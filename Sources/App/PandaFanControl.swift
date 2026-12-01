@@ -344,15 +344,22 @@ enum DashboardPanel: String, CaseIterable {
         var parts: [String] = []
         if look.temperatureInMenuBar { parts.append(sensor.map { String(format: "%.0f°", $0.temperature) } ?? "—") }
         if look.batteryInMenuBar, let level = battery.battery?.level { parts.append("\(level)%") }
-        let signature = "\(parts)|\(sensor?.name ?? "")|\(battery.battery?.level ?? -1)|\(battery.stateTitle)|\(look.showDockIcon)|\(look.theme)"
+        let charger = battery.battery?.adapterProblem
+        let signature = "\(parts)|\(charger ?? "")|\(sensor?.name ?? "")|\(battery.battery?.level ?? -1)|\(battery.stateTitle)|\(look.showDockIcon)|\(look.theme)"
         guard signature != lastStatus else { return } // several publishes per tick, one menu bar redraw
         lastStatus = signature
         let button = statusItem?.button
-        button?.image = NSImage(systemSymbolName: look.temperatureInMenuBar || parts.isEmpty ? "thermometer.medium" : "battery.75", accessibilityDescription: "Panda MacOS Control")
+        if charger != nil {
+            // An orange triangle instead of the usual icon: the charger cannot power this Mac properly.
+            button?.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Неподходящая зарядка")?
+                .withSymbolConfiguration(.init(paletteColors: [.white, .systemOrange]))
+        } else {
+            button?.image = NSImage(systemSymbolName: look.temperatureInMenuBar || parts.isEmpty ? "thermometer.medium" : "battery.75", accessibilityDescription: "Panda MacOS Control")
+        }
         button?.imagePosition = .imageLeading
         button?.attributedTitle = NSAttributedString(string: parts.isEmpty ? "" : " " + parts.joined(separator: " · "), attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)])
         statusItem?.length = NSStatusItem.variableLength
-        button?.toolTip = [sensor?.name, battery.battery.map { "Аккумулятор: \($0.level)%, \(battery.stateTitle)" }].compactMap { $0 }.joined(separator: "\n")
+        button?.toolTip = [charger, sensor?.name, battery.battery.map { "Аккумулятор: \($0.level)%, \(battery.stateTitle)" }].compactMap { $0 }.joined(separator: "\n")
         let policy: NSApplication.ActivationPolicy = look.showDockIcon ? .regular : .accessory
         if NSApp.activationPolicy() != policy { NSApp.setActivationPolicy(policy) }
         let appearance: NSAppearance? = look.theme == 1 ? NSAppearance(named: .aqua) : look.theme == 2 ? NSAppearance(named: .darkAqua) : nil
@@ -379,6 +386,12 @@ enum DashboardPanel: String, CaseIterable {
         menu.addItem(.separator())
         let level = battery.battery.map { "\($0.level)% · " } ?? ""
         menu.addItem(withTitle: "Аккумулятор: \(level)\(battery.stateTitle)", action: nil, keyEquivalent: "")
+        if let charger = battery.battery?.adapterProblem {
+            let warning = menu.addItem(withTitle: "Неподходящая зарядка", action: nil, keyEquivalent: "")
+            warning.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(paletteColors: [.white, .systemOrange]))
+            warning.toolTip = charger
+        }
         let limits = NSMenuItem(title: "Лимит заряда: \(battery.file.charge.limit)%", action: nil, keyEquivalent: "")
         let limitMenu = NSMenu()
         for value in [50, 60, 70, 80, 90, 100] {
