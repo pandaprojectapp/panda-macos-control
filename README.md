@@ -10,6 +10,14 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/pandaprojectapp/panda-macos-control/releases/latest"><img src="https://img.shields.io/github/v/release/pandaprojectapp/panda-macos-control?label=%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F&color=00b4d8" alt="Версия"></a>
+  <img src="https://img.shields.io/badge/macOS-13%2B-black?logo=apple" alt="macOS 13+">
+  <img src="https://img.shields.io/badge/Mac-Intel-0071c5" alt="Intel">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/%D0%BB%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-green" alt="MIT"></a>
+  <img src="https://img.shields.io/badge/%D1%81%D0%B4%D0%B5%D0%BB%D0%B0%D0%BD%D0%BE%20%D1%81-Claude%20Code-d97757" alt="Сделано с Claude Code">
+</p>
+
+<p align="center">
   <img src="docs/screenshots/cooling-dark.png" width="49%" alt="Охлаждение, тёмная тема">
   <img src="docs/screenshots/battery-light.png" width="49%" alt="Батарея и питание, светлая тема">
 </p>
@@ -21,6 +29,8 @@
 Управление вентиляторами и лимит заряда на Mac обычно требуют двух разных платных утилит, а самое полезное в них спрятано за лицензией или подпиской. Panda MacOS Control делает и то и другое сам, бесплатно, и хранит все настройки только на вашем Mac.
 
 Проект написан с нуля и не содержит кода других приложений.
+
+> 🤖 **Приложение создано с помощью [Claude Code](https://claude.com/claude-code)** — ИИ-ассистента для программирования от Anthropic. Код, дизайн, тесты на реальном железе и эта страница сделаны в диалоге человека и ИИ.
 
 ## Возможности
 
@@ -73,7 +83,7 @@
 
 ## Установка
 
-1. Скачайте `PandaMacOSControl-1.0.0.zip` со страницы **Releases**, распакуйте и перенесите `PandaMacOSControl.app` в «Программы».
+1. Скачайте `PandaMacOSControl-1.0.0.zip` со страницы [**Releases**](https://github.com/pandaprojectapp/panda-macos-control/releases/latest), распакуйте и перенесите `PandaMacOSControl.app` в «Программы».
 2. Приложение не подписано сертификатом Apple Developer, поэтому при первом запуске macOS его заблокирует. Откройте **Системные настройки → Конфиденциальность и безопасность** и нажмите **«Всё равно открыть»**. Или выполните в Терминале:
    ```bash
    xattr -dr com.apple.quarantine /Applications/PandaMacOSControl.app
@@ -114,8 +124,8 @@
 Нужны Xcode Command Line Tools (Swift 5.9+).
 
 ```bash
-git clone <адрес репозитория>
-cd <папка репозитория>
+git clone https://github.com/pandaprojectapp/panda-macos-control.git
+cd panda-macos-control
 ./build.sh
 open PandaMacOSControl.app
 ```
@@ -128,6 +138,15 @@ swiftc Tests/system-monitor.swift Sources/App/SystemMonitor.swift -o .build/syst
 ```
 
 Иконку можно перерисовать скриптом `swift tools/icon/make-icon.swift` с последующим `iconutil -c icns Resources/AppIcon.iconset -o Resources/AppIcon.icns`.
+
+## Доработать под себя с помощью ИИ
+
+Хотите другой набор функций, свой язык интерфейса или поддержку другой модели Mac? Не обязательно разбираться в коде самому.
+
+1. Скачайте исходники (`git clone` или **Code → Download ZIP**).
+2. Откройте папку в ИИ-ассистенте: [Claude Code](https://claude.com/claude-code), Cursor, Codex или любом другом.
+3. Дайте ему файл [`AI_PROMPT.md`](AI_PROMPT.md) — там описано, как устроено приложение, где что лежит, как собирать и тестировать и каких правил безопасности держаться. Для Claude Code достаточно скопировать его в `CLAUDE.md`, для Codex и Cursor — в `AGENTS.md`.
+4. Опишите словами, что хотите изменить, и попросите собрать приложение.
 
 ## Удаление
 
