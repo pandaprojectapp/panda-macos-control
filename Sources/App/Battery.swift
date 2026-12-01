@@ -179,7 +179,7 @@ enum Helper {
         advanceModes(b)
         runSchedule()
         let d = ChargePolicy.decide(file.charge, mode: file.mode, step: file.calibration, pauseLevel: file.pauseLevel,
-                                    level: b.controlLevel, temperature: b.temperature, pluggedIn: b.physicallyConnected,
+                                    level: b.level, controlLevel: b.controlLevel, temperature: b.temperature, pluggedIn: b.physicallyConnected,
                                     wasPaused: decision?.paused ?? false, wasHeatPaused: decision?.heatPaused ?? false)
         decision = d
         handleSleep(b)
@@ -193,7 +193,7 @@ enum Helper {
             case .chargeFull where b.level >= 100: file.calibration = .dischargeLow
             case .dischargeLow where b.level <= 10: file.calibration = .rechargeFull
             case .rechargeFull where b.level >= 100: file.calibration = .dischargeToLimit
-            case .dischargeToLimit where b.controlLevel <= file.charge.limit:
+            case .dischargeToLimit where b.level <= file.charge.limit:
                 file.calibration = nil; file.charge.lastCalibration = Date(); log("Калибровка", "завершена")
             default: break
             }
@@ -201,7 +201,7 @@ enum Helper {
         }
         switch file.mode {
         case .fullCharge where b.level >= 100 && !b.physicallyConnected: file.mode = .normal
-        case .discharge where b.controlLevel <= file.charge.limit: file.mode = .normal
+        case .discharge where b.level <= file.charge.limit: file.mode = .normal
         default: break
         }
         let weeks = file.charge.calibrationWeeks

@@ -18,6 +18,14 @@ import Foundation
         precondition(d(50, mode: .pause, pauseLevel: 47).limit == 47)
         precondition(d(10, mode: .pause, pauseLevel: 10).limit == 20) // firmware floor
         precondition(d(70, mode: .discharge).discharge && !d(60, mode: .discharge).discharge)
+        // macOS shows 2 points more than the controller: BCLM shifts so charging stops at the shown limit.
+        func shifted(_ level: Int, raw: Int, paused: Bool = false) -> ChargeDecision {
+            ChargePolicy.decide(s, mode: .normal, step: nil, pauseLevel: nil, level: level, controlLevel: raw, temperature: 30, pluggedIn: false, wasPaused: paused, wasHeatPaused: false)
+        }
+        precondition(shifted(50, raw: 48) == .init(limit: 58, discharge: false, paused: false, heatPaused: false))
+        precondition(shifted(60, raw: 58).paused && shifted(60, raw: 58).limit == 53)
+        precondition(shifted(50, raw: 52).limit == 62) // controller ahead of macOS: allow it a bit higher
+        precondition(shifted(99, raw: 97, paused: false).limit < 100)
         s.heatProtection = true; s.maxTemperature = 35
         precondition(d(40, temp: 36) == .init(limit: 40, discharge: false, paused: true, heatPaused: true))
         precondition(d(40, temp: 34, heat: true).heatPaused)    // 2 °C hysteresis
