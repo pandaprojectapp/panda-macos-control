@@ -8,6 +8,8 @@ struct ProcessMonitorView: View {
     @State private var unavailable = false
     @State private var page = 0
     @State private var history: [ResourcePoint] = []
+    /// The process list costs a `ps` run per refresh, so it is off until asked for.
+    @State private var showProcesses = false
     private let pageSize = 40
 
     private var rows: [ProcessRow] {
@@ -19,6 +21,12 @@ struct ProcessMonitorView: View {
     var body: some View {
       VStack(spacing: 14) {
         ResourceCards(snapshot: snapshot, history: history)
+        if !showProcesses {
+            Button { showProcesses = true } label: { Label("Показать процессы", systemImage: "list.bullet.rectangle") }
+                .controlSize(.large)
+                .help("Список процессов обновляется каждые 2 секунды и немного нагружает Mac, поэтому по умолчанию скрыт")
+            Spacer(minLength: 0)
+        } else {
         PandaCard(title: "Процессы", icon: "list.bullet.rectangle", tint: Palette.system, stretch: true) {
             if unavailable { Text("Не удалось обновить показатели.").foregroundStyle(.orange) }
             let filtered = rows
@@ -42,15 +50,18 @@ struct ProcessMonitorView: View {
                 Text("\(currentPage + 1) / \(pageCount) · \(filtered.count) процессов").monospacedDigit()
                 Button { page = currentPage + 1 } label: { Image(systemName: "chevron.right") }
                     .disabled(currentPage + 1 >= pageCount).help("Следующая страница")
+                Button("Скрыть") { showProcesses = false; snapshot?.processes = [] }
             }
+        }
         }
       }
         .padding(16)
         .onChange(of: search) { _ in page = 0 }
         .onChange(of: order) { _ in page = 0 }
-        .task {
+        .task(id: showProcesses) {
             while !Task.isCancelled {
-                let sample = await Task.detached(priority: .utility) { SystemMonitor.read() }.value
+                let withProcesses = showProcesses
+                let sample = await Task.detached(priority: .utility) { withProcesses ? SystemMonitor.read() : SystemMonitor.readResources() }.value
                 guard !Task.isCancelled else { break }
                 snapshot = sample
                 unavailable = sample == nil

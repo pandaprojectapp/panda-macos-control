@@ -5,6 +5,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <os/lock.h>
 
 // AppleSMC's undocumented Intel request layout. Keep the offsets checked at build time.
 typedef struct {
@@ -61,13 +62,32 @@ static bool call(uint32_t connection, const Packet *input, Packet *output) {
         && size == sizeof(*output) && output->result == 0;
 }
 
-bool panda_smc_read(uint32_t connection, uint32_t key, PandaSMCValue *value) {
+// Key metadata never changes at runtime, so cache it: one SMC round trip per read instead of two.
+typedef struct { uint32_t key; SMCKeyInfo info; } CachedInfo;
+static CachedInfo infoCache[96];
+static unsigned infoCount;
+static os_unfair_lock infoLock = OS_UNFAIR_LOCK_INIT;
+
+static bool keyInfo(uint32_t connection, uint32_t key, SMCKeyInfo *info) {
+    os_unfair_lock_lock(&infoLock);
+    for (unsigned i = 0; i < infoCount; i++) if (infoCache[i].key == key) { *info = infoCache[i].info; os_unfair_lock_unlock(&infoLock); return true; }
+    os_unfair_lock_unlock(&infoLock);
     Packet input = { .key = key, .command = 9 }, output;
-    if (!call(connection, &input, &output) || output.info.dataSize == 0 || output.info.dataSize > sizeof(value->bytes)) return false;
-    value->size = output.info.dataSize;
-    value->type = output.info.dataType;
-    value->attributes = output.info.dataAttributes;
-    input.command = 5;
+    bool found = call(connection, &input, &output);
+    *info = found ? output.info : (SMCKeyInfo){ 0 }; // a missing key is cached as size 0 and stays missing
+    os_unfair_lock_lock(&infoLock);
+    if (infoCount < sizeof infoCache / sizeof *infoCache) infoCache[infoCount++] = (CachedInfo){ key, *info };
+    os_unfair_lock_unlock(&infoLock);
+    return found;
+}
+
+bool panda_smc_read(uint32_t connection, uint32_t key, PandaSMCValue *value) {
+    SMCKeyInfo info;
+    if (!keyInfo(connection, key, &info) || info.dataSize == 0 || info.dataSize > sizeof(value->bytes)) return false;
+    value->size = info.dataSize;
+    value->type = info.dataType;
+    value->attributes = info.dataAttributes;
+    Packet input = { .key = key, .command = 5 }, output;
     input.info.dataSize = value->size;
     if (!call(connection, &input, &output)) return false;
     memcpy(value->bytes, output.bytes, value->size);

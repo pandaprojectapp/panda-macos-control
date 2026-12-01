@@ -153,7 +153,15 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Set by the window: with no window and no profile only the menu bar needs data, every third tick is enough.
+    var windowVisible = true
+    private var idleTicks = 0
+
     private func tick() {
+        if !windowVisible && activeProfile == nil {
+            idleTicks += 1
+            guard idleTicks % 3 == 0 else { return }
+        }
         refresh()
         guard let active = activeProfile else { return }
         // Renew with the preset's current values so edits to an active profile take effect.
@@ -308,7 +316,7 @@ enum DashboardPanel: String, CaseIterable {
             DispatchQueue.main.async { self?.updateStatus() }
         }
         updateStatus()
-        if battery.file.appearance.openWindowAtLaunch && !launchedAtLogin { showWindow() }
+        if battery.file.appearance.openWindowAtLaunch && !launchedAtLogin { showWindow() } else { state.windowVisible = false }
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -407,9 +415,11 @@ enum DashboardPanel: String, CaseIterable {
                 DispatchQueue.main.async {
                     panel?.contentViewController = nil // AppKit may keep the closed window alive; the SwiftUI tree must go regardless
                     self?.window = nil
+                    self?.state.windowVisible = false
                 }
             }
             window = panel
+            state.windowVisible = true
         }
         NSApp.activate(ignoringOtherApps: true)
         window?.deminiaturize(nil)

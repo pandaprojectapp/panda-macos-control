@@ -146,6 +146,16 @@ struct BatterySnapshot {
 
 enum SystemMonitor {
     /// `ps` sees every process (including system ones) for ~0.05 s of CPU; `top -l 2` cost ~1.1 s per refresh.
+    /// Whole-machine numbers only (kernel counters, no subprocess): what the resource cards need.
+    static func readResources() -> SystemSnapshot {
+        var snapshot = SystemSnapshot()
+        snapshot.cpu = cpuLoad()
+        snapshot.memoryUsage = memoryUsage()
+        snapshot.memory = memorySummary()
+        snapshot.gpus = GPUMonitor.read()
+        return snapshot
+    }
+
     static func read() -> SystemSnapshot? {
         let ps = Process()
         let pipe = Pipe()
@@ -156,11 +166,9 @@ enum SystemMonitor {
         do { try ps.run() } catch { return nil }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         ps.waitUntilExit()
-        guard ps.terminationStatus == 0, var snapshot = parse(String(decoding: data, as: UTF8.self), samplerPID: Int(ps.processIdentifier)) else { return nil }
-        snapshot.cpu = cpuLoad()
-        snapshot.memoryUsage = memoryUsage()
-        snapshot.memory = memorySummary()
-        snapshot.gpus = GPUMonitor.read()
+        guard ps.terminationStatus == 0, let parsed = parse(String(decoding: data, as: UTF8.self), samplerPID: Int(ps.processIdentifier)) else { return nil }
+        var snapshot = readResources()
+        snapshot.processes = parsed.processes
         return snapshot
     }
 

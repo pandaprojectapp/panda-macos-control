@@ -14,12 +14,25 @@ struct Snapshot { var fans: [Fan] = []; var sensors: [Sensor] = []; var activeSe
 
 enum Telemetry {
     static func code(_ text: String) -> UInt32 { text.utf8.reduce(0) { ($0 << 8) | UInt32($1) } }
+    /// One AppleSMC connection for the app's lifetime; opening one per tick cost more than the reads.
+    static let shared: UInt32 = panda_smc_open()
+
     static func read() -> Snapshot {
-        let conn = panda_smc_open(); guard conn != 0 else { return Snapshot() }; defer { panda_smc_close(conn) }
-        return read(connection: conn)
+        shared == 0 ? Snapshot() : read(connection: shared)
     }
 
+    /// Fan count and hardware limits are fixed per machine: read once instead of every tick.
+    private static var fixed: [String: Double?] = [:]
+    private static let fixedLock = NSLock()
+
     static func read(connection conn: UInt32) -> Snapshot {
+        func constant(_ key: String) -> Double? {
+            fixedLock.lock(); defer { fixedLock.unlock() }
+            if let known = fixed[key] { return known }
+            let v = value(key)?.0
+            fixed[key] = v
+            return v
+        }
         func value(_ key: String) -> (Double, UInt32, UInt8)? {
             var raw = PandaSMCValue(); guard panda_smc_read(conn, code(key), &raw) else { return nil }
             let bytes = withUnsafeBytes(of: raw.bytes) { Array($0.prefix(Int(raw.size))) }
@@ -36,13 +49,13 @@ enum Telemetry {
         }
         func rpm(_ x: Double?) -> Int? { guard let x, (0...12_000).contains(x) else { return nil }; return Int(x.rounded()) }
         var out = Snapshot()
-        if let count = value("FNum")?.0, (1...8).contains(count), count.rounded() == count {
+        if let count = constant("FNum"), (1...8).contains(count), count.rounded() == count {
             out.fans = (0..<Int(count)).map { i in
                 let mode = value("F\(i)Md").flatMap { reading in
                     reading.1 == code("ui8 ") ? Int(reading.0) : nil
                 }
                 return Fan(id: i, rpm: rpm(value("F\(i)Ac")?.0),
-                           minimum: rpm(value("F\(i)Mn")?.0), maximum: rpm(value("F\(i)Mx")?.0),
+                           minimum: rpm(constant("F\(i)Mn")), maximum: rpm(constant("F\(i)Mx")),
                            target: rpm(value("F\(i)Tg")?.0), mode: mode)
             }
         }

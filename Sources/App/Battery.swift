@@ -144,7 +144,7 @@ enum Helper {
     }
 
     nonisolated static func readLimit() -> Int? {
-        let c = panda_smc_open(); guard c != 0 else { return nil }; defer { panda_smc_close(c) }
+        let c = Telemetry.shared; guard c != 0 else { return nil }
         var v = PandaSMCValue()
         guard panda_smc_read(c, Telemetry.code("BCLM"), &v), v.size == 1 else { return nil }
         return Int(v.bytes.0)
@@ -209,12 +209,17 @@ enum Helper {
         }
     }
 
+    private var lastHelperCheck = Date.distantPast
+
     private func sync(_ d: ChargeDecision) {
-        guard !busy else { return }
-        busy = true
         setInflowDisabled(d.discharge)
         let limit = smcLimit
         let blockSleep = file.sleepBlocked
+        // Talk to the helper only when there is something to send, plus a liveness check once a minute.
+        let needed = limit != d.limit || blockSleep || Date().timeIntervalSince(lastHelperCheck) >= 60
+        guard Helper.supported, needed, !busy else { return }
+        busy = true
+        lastHelperCheck = Date()
         queue.async {
             let ready = Helper.request("PING") == Helper.version
             var problems: [String] = []
