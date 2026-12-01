@@ -24,6 +24,17 @@ struct Preset: Codable, Identifiable, Equatable {
         && minimumRPM <= maximumRPM
     }
 }
+extension Preset {
+    /// Why the preset is invalid, in words for the editor; nil when it is fine.
+    var problem: String? {
+        if valid { return nil }
+        if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "Введите название профиля" }
+        if minimumTemperature >= maximumTemperature { return "«От» должно быть меньше «До» — значение не принято" }
+        if minimumRPM > maximumRPM { return "Обороты «от» должны быть не больше «до» — значение не принято" }
+        return "Температура 0–120 °C, обороты 0–12 000 — значение не принято"
+    }
+}
+
 struct PresetStore {
     private struct File: Codable { let version: Int; let presets: [Preset] }
     var url: URL

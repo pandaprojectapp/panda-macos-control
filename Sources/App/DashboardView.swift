@@ -155,26 +155,28 @@ struct DashboardView: View {
                 Picker("Датчик", selection: Binding(get: { binding.wrappedValue.sensorID ?? state.selectedSensorID ?? "" }, set: { var p = binding.wrappedValue; p.sensorID = $0; state.update(p) })) {
                     ForEach(state.snapshot.sensors.sorted { ($0.name, $0.id) < ($1.name, $1.id) }) { Text($0.name).tag($0.id) }
                 }
-                if binding.wrappedValue.mode == .autoRange {
-                    HStack {
+                // The temperature range drives both modes.
+                HStack {
                         Text("От")
-                        TextField("°C", value: Binding(get: { binding.wrappedValue.minimumTemperature }, set: { var p = binding.wrappedValue; p.minimumTemperature = $0; state.update(p) }), format: .number)
+                        NumberField(placeholder: "°C", value: binding.wrappedValue.minimumTemperature) { var p = binding.wrappedValue; p.minimumTemperature = $0; return state.update(p) }
                             .frame(width: 70)
                         Text("°C до")
-                        TextField("°C", value: Binding(get: { binding.wrappedValue.maximumTemperature }, set: { var p = binding.wrappedValue; p.maximumTemperature = $0; state.update(p) }), format: .number)
+                        NumberField(placeholder: "°C", value: binding.wrappedValue.maximumTemperature) { var p = binding.wrappedValue; p.maximumTemperature = $0; return state.update(p) }
                             .frame(width: 70)
                         Text("°C")
                     }
-                } else {
-                    Text("Ручная настройка кривой").font(.caption.bold())
+                if binding.wrappedValue.mode == .manualCurve {
                     HStack {
                         Text("RPM от")
-                        TextField("RPM", value: Binding(get: { binding.wrappedValue.minimumRPM }, set: { var p = binding.wrappedValue; p.minimumRPM = $0; state.update(p) }), format: .number)
+                        NumberField(placeholder: "RPM", value: Double(binding.wrappedValue.minimumRPM)) { var p = binding.wrappedValue; p.minimumRPM = Int($0.rounded()); return state.update(p) }
                             .frame(width: 80)
                         Text("до")
-                        TextField("RPM", value: Binding(get: { binding.wrappedValue.maximumRPM }, set: { var p = binding.wrappedValue; p.maximumRPM = $0; state.update(p) }), format: .number)
+                        NumberField(placeholder: "RPM", value: Double(binding.wrappedValue.maximumRPM)) { var p = binding.wrappedValue; p.maximumRPM = Int($0.rounded()); return state.update(p) }
                             .frame(width: 80)
                     }
+                }
+                if let hint = state.profileHint {
+                    Label(hint, systemImage: "exclamationmark.circle.fill").font(.caption).foregroundStyle(.red)
                 }
             }
         }

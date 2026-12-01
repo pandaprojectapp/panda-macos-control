@@ -7,7 +7,7 @@ import Darwin
 final class AppState: ObservableObject {
     @Published var snapshot = Snapshot()
     @Published var presets: [Preset] = []
-    @Published var selectedPreset: UUID?
+    @Published var selectedPreset: UUID? { didSet { profileHint = nil } }
     @Published var selectedSensorID: String?
     @Published var error: String?
     @Published var selectedPanel: DashboardPanel = .overview
@@ -33,7 +33,10 @@ final class AppState: ObservableObject {
             selectedPreset = presets.first?.id
         } catch let e { error = "Не удалось прочитать пресеты: \(e.localizedDescription)" }
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in Task { @MainActor in self?.tick() } }
+        // .common: a default-mode timer stops while a menu is open, the fan lease would expire and fans fall back to macOS.
+        let t = Timer(timeInterval: 2, repeats: true) { [weak self] _ in Task { @MainActor in self?.tick() } }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
     }
 
     func refresh() {
@@ -231,10 +234,19 @@ final class AppState: ObservableObject {
         save()
     }
 
-    func update(_ preset: Preset) {
-        guard let i = presets.firstIndex(where: { $0.id == preset.id }) else { return }
+    /// Shown under the profile editor when an edit was rejected.
+    @Published private(set) var profileHint: String?
+
+    /// Invalid edits are rejected outright, so memory, disk and the running profile never disagree.
+    @discardableResult
+    func update(_ preset: Preset) -> Bool {
+        guard let i = presets.firstIndex(where: { $0.id == preset.id }) else { return false }
+        guard preset.valid else { profileHint = preset.problem; return false }
+        profileHint = nil
         presets[i] = preset
-        if preset.valid { error = nil; save() }
+        error = nil
+        save()
+        return true
     }
 
     func save() {

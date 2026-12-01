@@ -134,7 +134,10 @@ enum Helper {
         center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in Task { @MainActor in self?.screensWoke() } }
         readLowPower()
         tick()
-        timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in Task { @MainActor in self?.tick() } }
+        // .common: keep ticking (and renewing helper leases) while a menu is open or the window is dragged.
+        let t = Timer(timeInterval: 5, repeats: true) { [weak self] _ in Task { @MainActor in self?.tick() } }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
     }
 
     private func save() {

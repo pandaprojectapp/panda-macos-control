@@ -197,3 +197,30 @@ struct PillTabs<T: Hashable>: View {
         .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
     }
 }
+
+/// Numeric field that commits on Return or when focus leaves: half-typed numbers never reach the profile or disk.
+struct NumberField: View {
+    let placeholder: String
+    let value: Double
+    /// Returns whether the value was accepted.
+    let commit: (Double) -> Bool
+    @State private var text = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        TextField(placeholder, text: $text)
+            .focused($focused)
+            .onSubmit(apply)
+            .onChange(of: focused) { if !$0 { apply() } }
+            .onChange(of: value) { text = Self.format($0) } // values only change on commit, never mid-typing
+            .onAppear { text = Self.format(value) }
+    }
+
+    private func apply() {
+        let cleaned = text.replacingOccurrences(of: ",", with: ".").filter { !$0.isWhitespace }
+        if let number = Double(cleaned), number.isFinite, commit(number) { text = Self.format(number) }
+        else { text = Self.format(value) } // rejected or not a number: back to the stored value
+    }
+
+    static func format(_ v: Double) -> String { v.rounded() == v ? String(Int(v)) : String(v) }
+}
