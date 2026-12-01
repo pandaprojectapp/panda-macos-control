@@ -22,6 +22,15 @@ import Foundation
         if let load = SystemMonitor.cpuLoad() { precondition((0...100).contains(load)) }
         precondition(SystemMonitor.memorySummary()?.contains("ГБ") == true)
         precondition((SystemMonitor.read()?.processes.count ?? 0) > 50)
+        let memory = SystemMonitor.memoryUsage()!
+        precondition(memory.used > 0 && memory.used <= memory.total && memory.app >= 0)
+        let gpus = GPUMonitor.read()
+        for gpu in gpus {
+            print(gpu.name, gpu.integrated ? "встроенная" : "дискретная", gpu.utilization.map { "\($0)%" } ?? "—",
+                  gpu.memoryUsed.map { "\(Int($0 / 1_048_576)) МБ" } ?? "—", gpu.memoryTotal.map { "из \(Int($0 / 1_048_576)) МБ" } ?? "")
+            precondition(gpu.utilization.map { (0...100).contains($0) } ?? true)
+        }
+        precondition(Set(gpus.map(\.id)).count == gpus.count)
         print("Тесты монитора процессов пройдены")
     }
 }

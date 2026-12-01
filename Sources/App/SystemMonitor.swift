@@ -19,7 +19,56 @@ struct ProcessRow: Identifiable {
 struct SystemSnapshot {
     var cpu: Double?
     var memory: String?
+    var memoryUsage: MemoryUsage?
+    var gpus: [GPUSample] = []
     var processes: [ProcessRow] = []
+}
+
+/// Activity Monitor style memory split, bytes.
+struct MemoryUsage {
+    let total: Double, app: Double, wired: Double, compressed: Double, cached: Double, swap: Double
+    var used: Double { app + wired + compressed }
+}
+
+struct GPUSample: Identifiable {
+    let id: UInt64
+    let name: String
+    let integrated: Bool
+    let utilization: Double?
+    /// Discrete: VRAM in use. Integrated: shared system memory in use.
+    let memoryUsed: Double?
+    let memoryTotal: Double?
+}
+
+enum GPUMonitor {
+    /// Reads only the "PerformanceStatistics" property of each IOAccelerator: passive, does not wake a sleeping dGPU.
+    static func read() -> [GPUSample] {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &iterator) == KERN_SUCCESS else { return [] }
+        defer { IOObjectRelease(iterator) }
+        var result: [GPUSample] = []
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            defer { IOObjectRelease(service) }
+            var id: UInt64 = 0
+            IORegistryEntryGetRegistryEntryID(service, &id)
+            guard !result.contains(where: { $0.id == id }),
+                  let stats = IORegistryEntryCreateCFProperty(service, "PerformanceStatistics" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: Any] else { continue }
+            func parent(_ key: String) -> Any? {
+                IORegistryEntrySearchCFProperty(service, kIOServicePlane, key as CFString, kCFAllocatorDefault, IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents))
+            }
+            let model = (parent("model") as? Data).map { String(decoding: $0, as: UTF8.self).trimmingCharacters(in: .controlCharacters) }
+            let vramMB = (parent("VRAM,totalMB") as? NSNumber)?.doubleValue
+            let className = IOObjectCopyClass(service).map { $0.takeRetainedValue() as String } ?? ""
+            let integrated = vramMB == nil || className.hasPrefix("Intel")
+            // Driver counters are unsigned and occasionally wrap; anything outside 0...1 TiB is noise.
+            func number(_ key: String) -> Double? { (stats[key] as? NSNumber).map { Double($0.int64Value) }.flatMap { (0...1_099_511_627_776).contains($0) ? $0 : nil } }
+            let used = integrated ? number("inUseSysMemoryBytes") : number("inUseVidMemoryBytes")
+            result.append(GPUSample(id: id, name: model ?? (integrated ? "Встроенная графика" : "Дискретная графика"), integrated: integrated,
+                                    utilization: number("Device Utilization %").map { min(100, max(0, $0)) },
+                                    memoryUsed: used, memoryTotal: integrated ? nil : vramMB.map { $0 * 1_048_576 }))
+        }
+        return result.sorted { $0.integrated && !$1.integrated }
+    }
 }
 
 struct BatterySnapshot {
@@ -109,7 +158,9 @@ enum SystemMonitor {
         ps.waitUntilExit()
         guard ps.terminationStatus == 0, var snapshot = parse(String(decoding: data, as: UTF8.self), samplerPID: Int(ps.processIdentifier)) else { return nil }
         snapshot.cpu = cpuLoad()
+        snapshot.memoryUsage = memoryUsage()
         snapshot.memory = memorySummary()
+        snapshot.gpus = GPUMonitor.read()
         return snapshot
     }
 
@@ -147,14 +198,23 @@ enum SystemMonitor {
         return total > 0 ? 100 * (total - delta[2]) / total : nil
     }
 
-    static func memorySummary() -> String? {
+    static func memoryUsage() -> MemoryUsage? {
         var stats = vm_statistics64()
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size)
         let result = withUnsafeMutablePointer(to: &stats) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count) } }
         guard result == KERN_SUCCESS else { return nil }
         let page = Double(vm_kernel_page_size)
-        let used = Double(UInt64(stats.active_count) + UInt64(stats.wire_count) + UInt64(stats.compressor_page_count)) * page
-        let total = Double(ProcessInfo.processInfo.physicalMemory)
-        return String(format: "%.1f ГБ занято из %.0f ГБ", used / 1_073_741_824, total / 1_073_741_824)
+        var swap = xsw_usage(), size = MemoryLayout<xsw_usage>.size
+        let swapUsed = sysctlbyname("vm.swapusage", &swap, &size, nil, 0) == 0 ? Double(swap.xsu_used) : 0
+        return MemoryUsage(total: Double(ProcessInfo.processInfo.physicalMemory),
+                           app: Double(stats.internal_page_count &- stats.purgeable_count) * page,
+                           wired: Double(stats.wire_count) * page,
+                           compressed: Double(stats.compressor_page_count) * page,
+                           cached: Double(UInt64(stats.external_page_count) + UInt64(stats.purgeable_count)) * page,
+                           swap: swapUsed)
+    }
+
+    static func memorySummary() -> String? {
+        memoryUsage().map { String(format: "%.1f ГБ занято из %.0f ГБ", $0.used / 1_073_741_824, $0.total / 1_073_741_824) }
     }
 }
