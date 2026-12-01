@@ -101,6 +101,8 @@ struct ResourceCards: View {
             if let igpu {
                 card(igpu.name, "display", Palette.fans, .cyan, value: igpu.utilization.map { String(format: "%.0f%%", $0) } ?? "—", key: \.integrated) {
                     Text("Встроенная · общая память \(igpu.memoryUsed.map(mb) ?? "—")").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text("Видео декодирует отдельный блок, не входит в %").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        .help("Проценты — загрузка 3D-ядра. Видео (YouTube, фильмы) аппаратно декодирует отдельный блок Quick Sync / VideoToolbox; macOS не сообщает его загрузку, поэтому при просмотре 4K график может оставаться низким.")
                 }
             }
             if let dgpu {
