@@ -1,0 +1,428 @@
+import SwiftUI
+import ServiceManagement
+import Combine
+import Darwin
+
+@MainActor
+final class AppState: ObservableObject {
+    @Published var snapshot = Snapshot()
+    @Published var presets: [Preset] = []
+    @Published var selectedPreset: UUID?
+    @Published var selectedSensorID: String?
+    @Published var error: String?
+    @Published var selectedPanel: DashboardPanel = .overview
+    @Published private(set) var restoring = false
+    @Published private(set) var recoveryMessage: String?
+    private(set) var recoveryDetails: String?
+
+    var automaticConfirmed: Bool {
+        snapshot.fans.map(\.id) == [0, 1] && snapshot.fans.allSatisfy { $0.mode == 0 }
+    }
+    var fanTargets: [Int: Int]? {
+        guard let preset = presets.first(where: { $0.id == selectedPreset }),
+              let sensorID = preset.sensorID ?? selectedSensorID,
+              let temperature = snapshot.sensors.first(where: { $0.id == sensorID })?.temperature else { return nil }
+        return FanTargets.rpm(for: preset, temperature: temperature, fans: snapshot.fans)
+    }
+    private let store = PresetStore.local
+    private var timer: Timer?
+
+    init() {
+        do {
+            presets = try store.load()
+            selectedPreset = presets.first?.id
+        } catch let e { error = "Не удалось прочитать пресеты: \(e.localizedDescription)" }
+        refresh()
+        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in Task { @MainActor in self?.tick() } }
+    }
+
+    func refresh() {
+        snapshot = Telemetry.read()
+        if selectedSensorID == nil { selectedSensorID = snapshot.sensors.first?.id }
+    }
+
+    @Published private(set) var applying = false
+    /// Background lease renewals every tick; kept out of `applying` so the UI does not flicker.
+    private var renewing = false
+    @Published private(set) var activeProfile: Preset?
+
+    nonisolated static func helperRequest(_ command: String) -> String? {
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var one: Int32 = 1
+        var timeout = timeval(tv_sec: 3, tv_usec: 0)
+        guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout.size(ofValue: one))) == 0,
+              setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout))) == 0,
+              setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout))) == 0 else { return nil }
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        let path = Array("/var/run/pandafancontrol.sock".utf8) + [0]
+        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: path) }
+        let connected = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        }
+        var uid: uid_t = 1
+        var gid: gid_t = 1
+        guard connected == 0, getpeereid(fd, &uid, &gid) == 0, uid == 0 else { return nil }
+        let data = Data((command + "\n").utf8)
+        guard data.withUnsafeBytes({ write(fd, $0.baseAddress, $0.count) }) == data.count else { return nil }
+        var bytes: [UInt8] = []
+        while bytes.count < 128 {
+            var byte: UInt8 = 0
+            guard read(fd, &byte, 1) == 1 else { return nil }
+            if byte == 10 { return String(bytes: bytes, encoding: .utf8) }
+            bytes.append(byte)
+        }
+        return nil
+    }
+
+    private func targets(for profile: Preset) -> [Int: Int]? {
+        guard let key = profile.sensorID, let temp = snapshot.sensors.first(where: { $0.id == key })?.temperature else { return nil }
+        return FanTargets.rpm(for: profile, temperature: temp, fans: snapshot.fans)
+    }
+
+    func applyProfile() {
+        guard !applying, !restoring, var profile = presets.first(where: { $0.id == selectedPreset }) else { return }
+        profile.sensorID = profile.sensorID ?? selectedSensorID
+        sendProfile(profile, renewal: false)
+    }
+
+    private func sendProfile(_ profile: Preset, renewal: Bool) {
+        guard !applying, !renewing, !restoring else { return }
+        guard let targets = targets(for: profile), let left = targets[0], let right = targets[1], targets.count == 2 else {
+            activeProfile = nil
+            error = "Нет данных выбранного датчика или диапазон профиля неверен."
+            return
+        }
+        if renewal { renewing = true } else { applying = true }
+        let command = "\(renewal ? "UPDATE" : "APPLY") \(left) \(right)"
+        let profile = profile
+        DispatchQueue.global(qos: .userInitiated).async {
+            let version = Self.helperRequest("PING")
+            let compatible = version == Helper.version
+            let result = compatible ? Self.helperRequest(command) : nil
+            DispatchQueue.main.async {
+                self.applying = false
+                self.renewing = false
+                // The user returned control to macOS while this renewal was in flight.
+                if renewal && self.activeProfile == nil { return }
+                self.refresh()
+                if result == "OK profile", self.snapshot.fans.map(\.id) == [0, 1], self.snapshot.fans.allSatisfy({ $0.mode == 1 }) {
+                    if !renewal {
+                        self.activeProfile = profile
+                        self.error = nil
+                        self.recoveryMessage = "Активен профиль: \(profile.name)"
+                    }
+                } else {
+                    self.activeProfile = nil
+                    self.recoveryMessage = nil
+                    let reason: String
+                    if !compatible {
+                        reason = !Helper.supported ? Helper.unsupportedText : version == nil ? "Системный помощник не отвечает." : "Версии приложения и системного помощника не совпадают."
+                    } else if result == "ERR lease-expired" {
+                        reason = "Срок управления профилем истёк."
+                    } else {
+                        reason = "Системный помощник не подтвердил профиль" + (result.map { " (\($0))" } ?? " (нет ответа)") + "."
+                    }
+                    self.error = reason + (self.automaticConfirmed ? " Оба вентилятора в режиме macOS." : " Возврат в режим macOS не подтверждён.")
+                }
+            }
+        }
+    }
+
+    private func runPrivileged(_ arguments: [String], completion: @escaping (Int32, String) -> Void) {
+        let executable = Bundle.main.executableURL?.path ?? ""
+        let command = ([executable] + arguments).map(Self.shellQuote).joined(separator: " ")
+        let script = "do shell script \(Self.appleQuote(command)) with administrator privileges"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let process = Process()
+            let output = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            process.arguments = ["-e", script]
+            process.standardOutput = output
+            process.standardError = output
+            do {
+                try process.run()
+                let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                process.waitUntilExit()
+                DispatchQueue.main.async { completion(process.terminationStatus, text.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            } catch {
+                DispatchQueue.main.async { completion(-1, error.localizedDescription) }
+            }
+        }
+    }
+
+    private func tick() {
+        refresh()
+        guard let active = activeProfile else { return }
+        // Renew with the preset's current values so edits to an active profile take effect.
+        var current = presets.first { $0.id == active.id && $0.valid } ?? active
+        current.sensorID = current.sensorID ?? active.sensorID ?? selectedSensorID
+        if current != active { activeProfile = current } // avoid a full window redraw every tick
+        sendProfile(current, renewal: true)
+    }
+
+    func restoreAutomatic() {
+        guard !applying else { return }
+        activeProfile = nil
+        guard !restoring else { return }
+        restoring = true
+        recoveryMessage = nil
+        recoveryDetails = nil
+        DispatchQueue.global(qos: .userInitiated).async {
+            let response = Self.helperRequest("PING") == Helper.version ? Self.helperRequest("RESTORE") : nil
+            DispatchQueue.main.async {
+                self.refresh()
+                if self.automaticConfirmed {
+                    self.restoring = false
+                    self.error = nil
+                    self.recoveryMessage = "Оба вентилятора в режиме macOS."
+                } else {
+                    self.finishRecovery(response)
+                }
+            }
+        }
+    }
+
+    private func finishRecovery(_ response: String?) {
+        runPrivileged(["--fan-restore"]) { [weak self] code, output in
+            guard let self else { return }
+            self.refresh()
+            self.restoring = false
+            if self.automaticConfirmed {
+                self.error = nil
+                self.recoveryMessage = "Оба вентилятора в режиме macOS."
+            } else {
+                self.recoveryMessage = "Автоматический режим не подтверждён. Не запускайте нагрузку."
+                self.recoveryDetails = output.isEmpty ? (response ?? "Код завершения: \(code)") : output
+            }
+        }
+    }
+
+    func clearError() { error = nil }
+
+    private static func shellQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func appleQuote(_ value: String) -> String {
+        "\"" + value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+    }
+
+
+    func addPreset() {
+        let p = Preset(id: UUID(), name: "Новый пресет", sensorID: selectedSensorID, minimums: snapshot.fans.map { $0.minimum ?? 2000 })
+        presets.append(p); selectedPreset = p.id; save()
+    }
+
+    func deleteSelected() {
+        guard let id = selectedPreset else { return }
+        presets.removeAll { $0.id == id }
+        selectedPreset = presets.first?.id
+        save()
+    }
+
+    func update(_ preset: Preset) {
+        guard let i = presets.firstIndex(where: { $0.id == preset.id }) else { return }
+        presets[i] = preset
+        if preset.valid { error = nil; save() }
+    }
+
+    func save() {
+        guard presets.allSatisfy(\.valid) else { return }
+        do { try store.save(presets) } catch let e { error = "Не удалось сохранить пресеты: \(e.localizedDescription)" }
+    }
+
+    func selectedBinding() -> Binding<Preset>? {
+        guard let id = selectedPreset, let i = presets.firstIndex(where: { $0.id == id }) else { return nil }
+        return Binding(get: { self.presets[i] }, set: { self.presets[i] = $0 })
+    }
+
+}
+
+/// Login-item state, read once: SMAppService.status is a synchronous XPC call and was being hit on every redraw.
+@MainActor final class LoginItem: ObservableObject {
+    static let shared = LoginItem()
+    @Published private(set) var enabled = SMAppService.mainApp.status == .enabled
+    func set(_ on: Bool) {
+        _ = try? (on ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister())
+        enabled = SMAppService.mainApp.status == .enabled
+    }
+}
+
+enum DashboardPanel: String, CaseIterable {
+    case overview = "Охлаждение", processes = "Диспетчер задач", battery = "Батарея и питание"
+    var icon: String { self == .overview ? "fan.fill" : self == .processes ? "chart.bar.xaxis" : "battery.75" }
+}
+
+@main enum PandaFanControlEntry {
+    @MainActor static func main() {
+        let args = Array(CommandLine.arguments.dropFirst())
+        if args.first == "--monitor-status" {
+            guard let sample = SystemMonitor.read(), let cpu = sample.cpu, let memory = sample.memory else {
+                print("Нет данных монитора системы.")
+                exit(1)
+            }
+            print("CPU: \(cpu)% · \(memory) · процессов: \(sample.processes.count)")
+            for row in sample.processes.prefix(5) { print("\(row.id)\t\(row.cpu)%\t\(row.memory)\t\(row.name)") }
+            if let battery = BatterySnapshot.read() {
+                print("Аккумулятор: \(battery.level)% · адаптер: \(battery.pluggedIn) · зарядка: \(battery.charging.map(String.init) ?? "—")")
+            } else { print("Аккумулятор недоступен") }
+            return
+        }
+        if args.first == "--battery" { exit(BatteryCLI.run(Array(args.dropFirst()))) }
+        if args.first == "--fan-status" { exit(FanTrial.status()) }
+        if args.first == "--fan-restore" { exit(FanTrial.restoreAutomatic()) }
+        let app = NSApplication.shared
+        let coordinator = DesktopCoordinator()
+        app.delegate = coordinator
+        app.setActivationPolicy(.accessory)
+        withExtendedLifetime(coordinator) { app.run() }
+    }
+}
+
+@MainActor final class DesktopCoordinator: NSObject, NSApplicationDelegate {
+    private let state = AppState()
+    private let battery = BatteryController()
+    private var window: NSWindow?
+    private var statusItem: NSStatusItem?
+    private var observation: AnyCancellable?
+
+    private var launchedAtLogin = false
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // The launch Apple event is only readable here; login items carry keyAELaunchedAsLogInItem.
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        launchedAtLogin = event?.eventID == AEEventID(kAEOpenApplication)
+            && event?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem)
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let item = NSStatusBar.system.statusItem(withLength: 59)
+        statusItem = item
+        item.button?.target = self
+        item.button?.action = #selector(statusClicked(_:))
+        item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        observation = state.objectWillChange.merge(with: battery.objectWillChange).sink { [weak self] _ in
+            DispatchQueue.main.async { self?.updateStatus() }
+        }
+        updateStatus()
+        if battery.file.appearance.openWindowAtLaunch && !launchedAtLogin { showWindow() }
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls where url.scheme == "pandacontrol" { battery.handle(url) }
+    }
+
+    private var lastStatus = ""
+
+    private func updateStatus() {
+        let look = battery.file.appearance
+        let key = state.presets.first { $0.id == state.selectedPreset }?.sensorID ?? state.selectedSensorID
+        let sensor = state.snapshot.sensors.first { $0.id == key }
+        var parts: [String] = []
+        if look.temperatureInMenuBar { parts.append(sensor.map { String(format: "%.0f°", $0.temperature) } ?? "—") }
+        if look.batteryInMenuBar, let level = battery.battery?.level { parts.append("\(level)%") }
+        let signature = "\(parts)|\(sensor?.name ?? "")|\(battery.battery?.level ?? -1)|\(battery.stateTitle)|\(look.showDockIcon)|\(look.theme)"
+        guard signature != lastStatus else { return } // several publishes per tick, one menu bar redraw
+        lastStatus = signature
+        let button = statusItem?.button
+        button?.image = NSImage(systemSymbolName: look.temperatureInMenuBar || parts.isEmpty ? "thermometer.medium" : "battery.75", accessibilityDescription: "Panda MacOS Control")
+        button?.imagePosition = .imageLeading
+        button?.attributedTitle = NSAttributedString(string: parts.isEmpty ? "" : " " + parts.joined(separator: " · "), attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)])
+        statusItem?.length = NSStatusItem.variableLength
+        button?.toolTip = [sensor?.name, battery.battery.map { "Аккумулятор: \($0.level)%, \(battery.stateTitle)" }].compactMap { $0 }.joined(separator: "\n")
+        let policy: NSApplication.ActivationPolicy = look.showDockIcon ? .regular : .accessory
+        if NSApp.activationPolicy() != policy { NSApp.setActivationPolicy(policy) }
+        let appearance: NSAppearance? = look.theme == 1 ? NSAppearance(named: .aqua) : look.theme == 2 ? NSAppearance(named: .darkAqua) : nil
+        if NSApp.appearance != appearance { NSApp.appearance = appearance }
+    }
+
+    @objc private func statusClicked(_ sender: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        guard event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true else {
+            showWindow(); return
+        }
+        let menu = NSMenu()
+        let profiles = NSMenuItem(title: "Профиль", action: nil, keyEquivalent: "")
+        let choices = NSMenu()
+        profiles.submenu = choices
+        menu.addItem(profiles)
+        if state.presets.isEmpty { choices.addItem(withTitle: "Нет профилей", action: nil, keyEquivalent: "") }
+        for preset in state.presets {
+            let item = choices.addItem(withTitle: preset.name, action: #selector(selectProfile(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = preset.id.uuidString
+            item.state = preset.id == state.selectedPreset ? .on : .off
+        }
+        menu.addItem(.separator())
+        let level = battery.battery.map { "\($0.level)% · " } ?? ""
+        menu.addItem(withTitle: "Аккумулятор: \(level)\(battery.stateTitle)", action: nil, keyEquivalent: "")
+        let limits = NSMenuItem(title: "Лимит заряда: \(battery.file.charge.limit)%", action: nil, keyEquivalent: "")
+        let limitMenu = NSMenu()
+        for value in [50, 60, 70, 80, 90, 100] {
+            let item = limitMenu.addItem(withTitle: "\(value)%", action: #selector(setLimit(_:)), keyEquivalent: "")
+            item.target = self; item.tag = value; item.state = value == battery.file.charge.limit ? .on : .off
+        }
+        limits.submenu = limitMenu
+        menu.addItem(limits)
+        for (title, mode) in [("Полная зарядка", ChargeMode.fullCharge), ("Приостановить зарядку", .pause), ("Разрядить до лимита", .discharge), ("Обычный режим", .normal)] {
+            let item = menu.addItem(withTitle: title, action: #selector(setChargeMode(_:)), keyEquivalent: "")
+            item.target = self; item.representedObject = mode.rawValue; item.state = battery.file.mode == mode ? .on : .off
+        }
+        menu.addItem(withTitle: battery.file.sleepBlocked ? "Разрешить сон" : "Запретить сон", action: #selector(toggleSleep), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Перезапустить", action: #selector(restart), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Выйти", action: #selector(quit), keyEquivalent: "").target = self
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.minY), in: sender)
+    }
+
+    @objc private func selectProfile(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? String, let id = UUID(uuidString: value) else { return }
+        state.selectedPreset = id
+    }
+
+    @objc private func setLimit(_ sender: NSMenuItem) { _ = battery.perform(.setLimit(sender.tag)) }
+    @objc private func setChargeMode(_ sender: NSMenuItem) { (sender.representedObject as? String).flatMap(ChargeMode.init(rawValue:)).map(battery.setMode) }
+    @objc private func toggleSleep() { battery.setSleepBlocked(!battery.file.sleepBlocked) }
+    @objc private func quit() { NSApp.terminate(nil) }
+    @objc private func restart() { NSApp.relaunch() }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showWindow(); return true
+    }
+
+    private func showWindow() {
+        if window == nil {
+            let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 930, height: 580), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+            panel.isReleasedWhenClosed = false
+            panel.title = "Panda MacOS Control"
+            panel.contentViewController = NSHostingController(rootView: DashboardView(state: state, battery: battery))
+            panel.contentMinSize = NSSize(width: 900, height: 560)
+            panel.center()
+            panel.setFrameAutosaveName("PandaMainWindow")
+            // Drop the whole SwiftUI tree when the window closes so a hidden window costs nothing.
+            NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: panel, queue: .main) { [weak self, weak panel] _ in
+                DispatchQueue.main.async {
+                    panel?.contentViewController = nil // AppKit may keep the closed window alive; the SwiftUI tree must go regardless
+                    self?.window = nil
+                }
+            }
+            window = panel
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window?.deminiaturize(nil)
+        window?.makeKeyAndOrderFront(nil)
+    }
+}
+
+extension NSApplication {
+    @MainActor func relaunch() {
+        let launcher = Process()
+        launcher.executableURL = URL(fileURLWithPath: "/bin/sh")
+        launcher.arguments = ["-c", "while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.1; done; exec /usr/bin/open \"$2\"", "panda-restart", String(ProcessInfo.processInfo.processIdentifier), Bundle.main.bundlePath]
+        do { try launcher.run(); terminate(nil) }
+        catch { presentError(error) }
+    }
+}

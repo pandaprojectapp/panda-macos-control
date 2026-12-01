@@ -1,0 +1,160 @@
+import Foundation
+import IOKit.ps
+import IOKit
+
+struct ProcessRow: Identifiable {
+    let id: Int
+    let name: String
+    let cpu: Double
+    let memory: String
+
+    var memoryBytes: Double {
+        guard let unit = memory.last else { return -1 }
+        let power = Array("BKMGTPE").firstIndex(of: unit)
+        guard let power, let amount = Double(memory.dropLast()) else { return Double(memory) ?? -1 }
+        return amount * pow(1024, Double(power))
+    }
+}
+
+struct SystemSnapshot {
+    var cpu: Double?
+    var memory: String?
+    var processes: [ProcessRow] = []
+}
+
+struct BatterySnapshot {
+    let level: Int
+    let pluggedIn: Bool
+    let charging: Bool?
+    var temperature: Double? = nil
+    var cycles: Int? = nil
+    var designCapacity: Int? = nil
+    var fullCapacity: Int? = nil
+    var adapterWatts: Int? = nil
+    var batteryWatts: Double? = nil
+    var physicallyConnected = false
+    var rawLevel: Int? = nil
+    /// The SMC compares BCLM with raw capacity, which can sit a few points below the macOS percentage.
+    var controlLevel: Int { rawLevel ?? level }
+    var minutesToFull: Int? = nil
+    var minutesToEmpty: Int? = nil
+    var condition: String? = nil
+    var adapterVoltage: Double? = nil
+    var adapterCurrent: Double? = nil
+
+    var healthPercent: Int? {
+        guard let designCapacity, designCapacity > 0, let fullCapacity else { return nil }
+        return Int((100 * Double(fullCapacity) / Double(designCapacity)).rounded())
+    }
+
+    static func read() -> Self? {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [AnyObject] else { return nil }
+        for source in sources {
+            guard let values = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue() as? [String: Any],
+                  values[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
+                  let current = values[kIOPSCurrentCapacityKey] as? Int,
+                  let maximum = values[kIOPSMaxCapacityKey] as? Int,
+                  maximum > 0, (0...maximum).contains(current) else { continue }
+            var reading = Self(level: Int((100 * Double(current) / Double(maximum)).rounded()),
+                               pluggedIn: values[kIOPSPowerSourceStateKey] as? String == kIOPSACPowerValue,
+                               charging: values[kIOPSIsChargingKey] as? Bool)
+            reading.physicallyConnected = reading.pluggedIn
+            reading.minutesToFull = values[kIOPSTimeToFullChargeKey] as? Int
+            reading.minutesToEmpty = values[kIOPSTimeToEmptyKey] as? Int
+            reading.condition = (values[kIOPSBatteryHealthKey] as? String).map { ["Good": "Нормальное", "Fair": "Удовлетворительное", "Poor": "Требует обслуживания"][$0] ?? $0 }
+            let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+            if service != 0 {
+                defer { IOObjectRelease(service) }
+                var properties: Unmanaged<CFMutableDictionary>?
+                if IORegistryEntryCreateCFProperties(service, &properties, kCFAllocatorDefault, 0) == kIOReturnSuccess,
+                   let data = properties?.takeRetainedValue() as? [String: Any] {
+                    if let raw = data["Temperature"] as? Int, (2532...3732).contains(raw) {
+                        reading.temperature = Double(raw) / 10 - 273.15
+                    }
+                    if let current = data["AppleRawCurrentCapacity"] as? Int, let maximum = data["AppleRawMaxCapacity"] as? Int, maximum > 0, (0...maximum).contains(current) {
+                        reading.rawLevel = Int((100 * Double(current) / Double(maximum)).rounded())
+                    }
+                    reading.cycles = data["CycleCount"] as? Int
+                    reading.designCapacity = data["DesignCapacity"] as? Int
+                    reading.fullCapacity = data["AppleRawMaxCapacity"] as? Int
+                    let adapter = data["AdapterDetails"] as? [String: Any]
+                    reading.adapterWatts = adapter?["Watts"] as? Int
+                    reading.adapterVoltage = (adapter?["AdapterVoltage"] as? Int).map { Double($0) / 1000 }
+                    reading.adapterCurrent = (adapter?["Current"] as? Int).map { Double($0) / 1000 }
+                    reading.physicallyConnected = reading.pluggedIn || (data["ExternalChargeCapable"] as? Bool == true && reading.adapterWatts != nil)
+                    if let voltage = data["Voltage"] as? NSNumber, let amperage = data["InstantAmperage"] as? NSNumber {
+                        let watts = Double(voltage.int64Value) * Double(amperage.int64Value) / 1_000_000
+                        if (-250...250).contains(watts) { reading.batteryWatts = watts }
+                    }
+                }
+            }
+            return reading
+        }
+        return nil
+    }
+}
+
+enum SystemMonitor {
+    /// `ps` sees every process (including system ones) for ~0.05 s of CPU; `top -l 2` cost ~1.1 s per refresh.
+    static func read() -> SystemSnapshot? {
+        let ps = Process()
+        let pipe = Pipe()
+        ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+        ps.arguments = ["-Aceo", "pid=,pcpu=,rss=,comm="]
+        ps.standardOutput = pipe
+        ps.standardError = FileHandle.nullDevice
+        do { try ps.run() } catch { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        ps.waitUntilExit()
+        guard ps.terminationStatus == 0, var snapshot = parse(String(decoding: data, as: UTF8.self), samplerPID: Int(ps.processIdentifier)) else { return nil }
+        snapshot.cpu = cpuLoad()
+        snapshot.memory = memorySummary()
+        return snapshot
+    }
+
+    /// Parses `ps -Aceo pid=,pcpu=,rss=,comm=` (rss in KiB).
+    static func parse(_ text: String, samplerPID: Int) -> SystemSnapshot? {
+        var snapshot = SystemSnapshot()
+        for line in text.split(separator: "\n") {
+            let fields = line.split(maxSplits: 3, whereSeparator: \.isWhitespace)
+            guard fields.count == 4, let pid = Int(fields[0]), pid != samplerPID,
+                  let cpu = Double(fields[1].replacingOccurrences(of: ",", with: ".")), cpu.isFinite, cpu >= 0,
+                  let rss = Double(fields[2]) else { continue }
+            snapshot.processes.append(ProcessRow(id: pid, name: fields[3].trimmingCharacters(in: .whitespaces), cpu: cpu, memory: size(kib: rss)))
+        }
+        return snapshot.processes.isEmpty ? nil : snapshot
+    }
+
+    /// "532M"-style text that ProcessRow.memoryBytes can sort on.
+    static func size(kib: Double) -> String {
+        kib >= 1_048_576 ? String(format: "%.1fG", kib / 1_048_576) : kib >= 1024 ? String(format: "%.0fM", kib / 1024) : String(format: "%.0fK", kib)
+    }
+
+    private static var previousTicks: [UInt32]?
+    private static let lock = NSLock()
+    /// Whole-machine CPU busy % since the previous call (Activity Monitor style).
+    static func cpuLoad() -> Double? {
+        var info = host_cpu_load_info()
+        var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, $0, &count) } }
+        guard result == KERN_SUCCESS else { return nil }
+        let ticks = [info.cpu_ticks.0, info.cpu_ticks.1, info.cpu_ticks.2, info.cpu_ticks.3] // user, system, idle, nice
+        lock.lock(); let previous = previousTicks; previousTicks = ticks; lock.unlock()
+        guard let old = previous else { return nil }
+        let delta = zip(ticks, old).map { Double($0 &- $1) }
+        let total = delta.reduce(0, +)
+        return total > 0 ? 100 * (total - delta[2]) / total : nil
+    }
+
+    static func memorySummary() -> String? {
+        var stats = vm_statistics64()
+        var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &stats) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count) } }
+        guard result == KERN_SUCCESS else { return nil }
+        let page = Double(vm_kernel_page_size)
+        let used = Double(UInt64(stats.active_count) + UInt64(stats.wire_count) + UInt64(stats.compressor_page_count)) * page
+        let total = Double(ProcessInfo.processInfo.physicalMemory)
+        return String(format: "%.1f ГБ занято из %.0f ГБ", used / 1_073_741_824, total / 1_073_741_824)
+    }
+}

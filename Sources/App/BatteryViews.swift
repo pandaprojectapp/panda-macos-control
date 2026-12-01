@@ -1,0 +1,354 @@
+import SwiftUI
+import Charts
+import ServiceManagement
+
+enum BatterySection: String, CaseIterable, Identifiable {
+    case dashboard = "Сводка", charging = "Лимит заряда", sleep = "Сон и крышка"
+    case power = "Энергосбережение", schedule = "По расписанию", commands = "Команды и ярлыки", appearance = "Вид и запуск"
+    var id: Self { self }
+    var subtitle: String {
+        switch self {
+        case .dashboard: "Заряд, здоровье, графики"
+        case .charging: "До скольких % заряжать"
+        case .sleep: "Не засыпать с закрытой крышкой"
+        case .power: "Экономия и прожорливые приложения"
+        case .schedule: "Действия в нужное время"
+        case .commands: "Управление из «Команд» и Терминала"
+        case .appearance: "Строка меню, Dock, тема"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .dashboard: "square.grid.2x2"; case .charging: "battery.75"; case .sleep: "moon"
+        case .power: "bolt"; case .schedule: "calendar"; case .commands: "command"; case .appearance: "paintbrush"
+        }
+    }
+}
+
+struct BatteryView: View {
+    @ObservedObject var battery: BatteryController
+    @State private var section: BatterySection = .dashboard
+
+    var body: some View {
+        HStack(spacing: 0) {
+            List(BatterySection.allCases, selection: $section) { item in
+                Label {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(item.rawValue).font(.callout.weight(.semibold))
+                        Text(item.subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                } icon: { Image(systemName: item.icon) }
+                .padding(.vertical, 3).tag(item)
+            }
+                .listStyle(.sidebar).scrollContentBackground(.hidden).frame(width: 250)
+                .background(.thinMaterial)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if let message = battery.message {
+                        Label(message, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                            .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 12).fill(Color.orange.opacity(0.12)))
+                    }
+                    switch section {
+                    case .dashboard: BatteryDashboard(battery: battery)
+                    case .charging: ChargingSettingsView(battery: battery)
+                    case .sleep: SleepSettingsView(battery: battery)
+                    case .power: PowerSettingsView(battery: battery)
+                    case .schedule: ScheduleView(battery: battery)
+                    case .commands: CommandsView()
+                    case .appearance: AppearanceView(battery: battery)
+                    }
+                }
+                .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                .animation(.easeInOut(duration: 0.2), value: section)
+            }
+        }
+    }
+}
+
+private struct Card<Content: View>: View {
+    let title: String; let icon: String; var tint: LinearGradient = Palette.battery; @ViewBuilder var content: Content
+    var body: some View { PandaCard(title: title, icon: icon, tint: tint, stretch: true) { content } }
+}
+
+private struct Row: View {
+    let name: String; let value: String
+    var body: some View { HStack { Text(name).foregroundStyle(.secondary); Spacer(); Text(value).monospacedDigit() }.font(.callout) }
+}
+
+private func minutes(_ m: Int?) -> String { m.map { $0 < 0 ? "считается…" : "\($0 / 60) ч \($0 % 60) мин" } ?? "—" }
+
+struct BatteryDashboard: View {
+    @ObservedObject var battery: BatteryController
+    var body: some View {
+        let b = battery.battery
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 12) {
+                Card(title: "Уровень заряда", icon: "battery.100") {
+                    HStack { Spacer(); BatteryRing(level: b?.level, limit: battery.file.charge.limit, charging: b?.charging == true); Spacer() }
+                    Text(battery.stateTitle).font(.callout.weight(.semibold)).frame(maxWidth: .infinity)
+                    Row(name: "Лимит в SMC", value: battery.smcLimit.map { "\($0)%" } ?? "—")
+                    Row(name: "Заряд по данным контроллера", value: b?.rawLevel.map { "\($0)%" } ?? "—")
+                    Row(name: "До полной зарядки", value: b?.charging == true ? minutes(b?.minutesToFull) : "—")
+                    Row(name: "Осталось работы", value: b?.pluggedIn == false ? minutes(b?.minutesToEmpty) : "—")
+                }
+                Card(title: "Здоровье батареи", icon: "heart.fill", tint: Palette.heat) {
+                    Row(name: "Проектная ёмкость", value: b?.designCapacity.map { "\($0) мА·ч" } ?? "—")
+                    Row(name: "Максимальная ёмкость", value: b?.fullCapacity.map { "\($0) мА·ч" } ?? "—")
+                    Row(name: "Здоровье", value: b?.healthPercent.map { "\($0)%" } ?? "—")
+                    Row(name: "Состояние по данным macOS", value: b?.condition ?? "—")
+                    Row(name: "Циклы перезарядки", value: b?.cycles.map(String.init) ?? "—")
+                }
+                Card(title: "Сетевой адаптер", icon: "powerplug.fill", tint: Palette.fans) {
+                    Row(name: "Подключён", value: b.map { $0.physicallyConnected ? "да" : "нет" } ?? "—")
+                    Row(name: "Мощность", value: b?.adapterWatts.map { "\($0) Вт" } ?? "—")
+                    Row(name: "Напряжение", value: b?.adapterVoltage.map { String(format: "%.1f В", $0) } ?? "—")
+                    Row(name: "Ток", value: b?.adapterCurrent.map { String(format: "%.2f А", $0) } ?? "—")
+                }
+            }.fixedSize(horizontal: false, vertical: true)
+            HStack(alignment: .top, spacing: 12) {
+                Card(title: "Температура аккумулятора", icon: "thermometer.medium", tint: Palette.heat) {
+                    Text(b?.temperature.map { String(format: "%.1f °C", $0) } ?? "—").font(.system(.title, design: .rounded).bold()).monospacedDigit()
+                        .foregroundStyle(Palette.temperature(b?.temperature ?? 0))
+                    Chart(battery.samples.filter { $0.temperature != nil }) {
+                        LineMark(x: .value("Время", $0.date), y: .value("°C", $0.temperature ?? 0)).interpolationMethod(.catmullRom).foregroundStyle(Palette.heat)
+                    }
+                    .frame(height: 110)
+                }
+                Card(title: "Энергопотребление", icon: "bolt.fill", tint: Palette.system) {
+                    Text(b?.batteryWatts.map { String(format: "%+.1f Вт", $0) } ?? "—").font(.system(.title, design: .rounded).bold()).monospacedDigit()
+                    Text("«+» — заряжается, «−» — расходуется").font(.caption).foregroundStyle(.secondary)
+                    Chart(battery.samples.filter { $0.watts != nil }) {
+                        LineMark(x: .value("Время", $0.date), y: .value("Вт", $0.watts ?? 0)).interpolationMethod(.catmullRom).foregroundStyle(Palette.system)
+                    }
+                    .frame(height: 92)
+                }
+            }.fixedSize(horizontal: false, vertical: true)
+            Card(title: "Уровень заряда за сеанс", icon: "chart.xyaxis.line") {
+                Chart(battery.samples) {
+                    AreaMark(x: .value("Время", $0.date), y: .value("%", $0.level)).interpolationMethod(.catmullRom)
+                        .foregroundStyle(LinearGradient(colors: [.mint.opacity(0.6), .mint.opacity(0.05)], startPoint: .top, endPoint: .bottom))
+                    LineMark(x: .value("Время", $0.date), y: .value("%", $0.level)).interpolationMethod(.catmullRom).foregroundStyle(Palette.battery)
+                    RuleMark(y: .value("Лимит", battery.file.charge.limit)).foregroundStyle(.orange).lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                }
+                .chartYScale(domain: 0...100).frame(height: 120)
+            }
+            HStack(spacing: 12) {
+                Card(title: "Калибровка", icon: "slider.horizontal.3", tint: Palette.fans) {
+                    Text("Последняя: " + (battery.file.charge.lastCalibration?.formatted(date: .abbreviated, time: .shortened) ?? "—")).font(.callout)
+                    if battery.file.calibration == nil { Button("Начать калибровку") { battery.startCalibration() } }
+                    else { Button("Остановить калибровку") { battery.stopCalibration() } }
+                }
+                Card(title: "Сон", icon: "moon.fill", tint: Palette.system) {
+                    Text(battery.file.sleepBlocked ? "Сон запрещён" : "Сон работает как в macOS").font(.callout)
+                    Button(battery.file.sleepBlocked ? "Разрешить" : "Запретить") { battery.setSleepBlocked(!battery.file.sleepBlocked) }
+                }
+            }.fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+struct ChargingSettingsView: View {
+    @ObservedObject var battery: BatteryController
+    @State private var installing = false
+    @State private var installError: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+          Card(title: "Лимит заряда", icon: "battery.75") {
+            Toggle("Управлять зарядкой", isOn: $battery.file.charge.enabled).toggleStyle(.switch)
+            HStack {
+                Text("\(battery.file.charge.limit)%").font(.system(size: 34, weight: .bold, design: .rounded)).monospacedDigit().foregroundStyle(Palette.battery).frame(width: 96, alignment: .leading)
+                Slider(value: Binding(get: { Double(battery.file.charge.limit) }, set: { battery.file.charge.limit = Int($0) }), in: 20...100, step: 1).tint(.mint)
+            }
+            Text("Лимит хранится в контроллере SMC, поэтому действует, даже когда Mac спит, выключен или Panda закрыта.")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Button("Полная зарядка") { battery.setMode(.fullCharge) }.disabled(battery.file.mode == .fullCharge)
+                Button("Приостановить зарядку") { battery.setMode(.pause) }.disabled(battery.file.mode == .pause)
+                Button("Разрядить до лимита") { battery.setMode(.discharge) }.disabled(battery.file.mode == .discharge)
+                Button("Обычный режим") { battery.setMode(.normal) }.disabled(battery.file.mode == .normal)
+            }
+            .buttonStyle(.bordered)
+          }
+          Card(title: "Бережная зарядка", icon: "sparkles", tint: Palette.fans) {
+            Toggle("Автоматическая разрядка до лимита при подключённом адаптере", isOn: $battery.file.charge.autoDischarge)
+            Text("Mac работает от аккумулятора, не отключая адаптер. Если Panda закроется, macOS сама вернёт питание от сети.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Stepper("Парусный режим: \(battery.file.charge.sailing)% — не подзаряжать, пока заряд не опустится на столько ниже лимита", value: $battery.file.charge.sailing, in: 0...15)
+            Toggle("Защита от перегрева", isOn: $battery.file.charge.heatProtection)
+            Stepper("Останавливать зарядку выше \(Int(battery.file.charge.maxTemperature)) °C", value: $battery.file.charge.maxTemperature, in: 25...50, step: 1)
+                .disabled(!battery.file.charge.heatProtection)
+          }
+          Card(title: "Калибровка", icon: "arrow.triangle.2.circlepath", tint: Palette.system) {
+            HStack(spacing: 8) {
+                ForEach(CalibrationStep.allCases, id: \.self) { step in
+                    Text(step.title).font(.caption).padding(6)
+                        .background(Capsule().fill(step == battery.file.calibration ? AnyShapeStyle(Palette.battery) : AnyShapeStyle(Color.primary.opacity(0.07))))
+                        .foregroundStyle(step == battery.file.calibration ? Color.white : Color.primary)
+                }
+            }
+            Picker("Автоматическая калибровка", selection: $battery.file.charge.calibrationWeeks) {
+                Text("Выключена").tag(0); Text("Каждую неделю").tag(1); Text("Каждые 2 недели").tag(2); Text("Каждый месяц").tag(4); Text("Каждые 2 месяца").tag(8)
+            }.frame(maxWidth: 360)
+            if battery.file.calibration == nil { Button("Начать калибровку сейчас") { battery.startCalibration() } }
+            else { Button("Остановить калибровку") { battery.stopCalibration() } }
+          }
+          Card(title: "Системный помощник", icon: battery.helperReady ? "checkmark.shield.fill" : "exclamationmark.shield.fill", tint: Palette.heat) {
+            Text(battery.helperReady ? "Установлен и отвечает." : "Нужен для записи лимита, разрядки, запрета сна и энергосбережения.").foregroundStyle(.secondary)
+            if Helper.supported {
+                Button(battery.helperReady ? "Переустановить помощника" : "Установить помощника") {
+                    installing = true
+                    battery.installHelper { installing = false; installError = $0 }
+                }.disabled(installing)
+            } else {
+                Text(Helper.unsupportedText).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
+            if let installError { Text(installError).foregroundStyle(.red).font(.caption) }
+            Text("Совет: выключите «Оптимизированную зарядку» в Системных настройках → Аккумулятор → ⓘ, иначе macOS будет вмешиваться в лимит.")
+                .font(.caption).foregroundStyle(.secondary)
+            Link("Открыть настройки аккумулятора", destination: URL(string: "x-apple.systempreferences:com.apple.Battery-Settings.extension")!)
+          }
+        }
+    }
+}
+
+struct SleepSettingsView: View {
+    @ObservedObject var battery: BatteryController
+    var body: some View {
+        Card(title: "Сон и крышка", icon: "moon.stars.fill", tint: Palette.system) {
+            Text("На Intel Mac лимит заряда хранится в SMC и действует во сне и после выключения — отдельно настраивать сон для этого не нужно.")
+                .font(.callout).foregroundStyle(.secondary)
+            Toggle("Запретить сон (в том числе при закрытой крышке)", isOn: Binding(get: { battery.file.sleepBlocked }, set: { battery.setSleepBlocked($0) }))
+            HStack {
+                Text("Снова включить сон при заряде")
+                Slider(value: Binding(get: { Double(battery.file.sleepResumeLevel) }, set: { battery.file.sleepResumeLevel = Int($0) }), in: 5...95, step: 1)
+                Text("\(battery.file.sleepResumeLevel)%").monospacedDigit().frame(width: 44)
+            }
+            Toggle("Снова включить сон при отключении адаптера", isOn: $battery.file.sleepResumeOnUnplug)
+            Divider()
+            Toggle("Блокировать экран при закрытии крышки, если сон запрещён", isOn: $battery.file.lockOnLidClose)
+            Toggle("Разрешить выключение дисплея и заставку, пока сон запрещён", isOn: $battery.file.allowDisplaySleep)
+            Toggle("Выключать звук, когда дисплей выключен, а сон запрещён", isOn: $battery.file.muteWhenDisplayOff)
+        }
+    }
+}
+
+struct PowerSettingsView: View {
+    @ObservedObject var battery: BatteryController
+    @State private var processes: [ProcessRow] = []
+    var body: some View {
+        Card(title: "Энергосбережение", icon: "bolt.fill", tint: Palette.heat) {
+            Picker("Режим энергосбережения", selection: Binding(get: { battery.lowPowerMode ?? .never }, set: { battery.setLowPower($0) })) {
+                ForEach(LowPowerMode.allCases, id: \.self) { Text($0.title).tag($0) }
+            }.frame(maxWidth: 380)
+            Divider()
+            Text("Приложения с высоким потреблением энергии").font(.headline)
+            Picker("Порог", selection: $battery.file.highEnergyThreshold) {
+                Text("Низкий (10% CPU)").tag(10.0); Text("Средний (25% CPU)").tag(25.0); Text("Высокий (50% CPU)").tag(50.0)
+            }.frame(maxWidth: 380)
+            Toggle("Учитывать фоновые процессы", isOn: $battery.file.includeBackground)
+            if processes.isEmpty { Text("Сейчас ничего не превышает порог.").foregroundStyle(.secondary) }
+            ForEach(processes) { p in
+                HStack { Text(p.name); Spacer(); Text(String(format: "%.1f%% CPU", p.cpu)).monospacedDigit(); Text(p.memory).monospacedDigit().frame(width: 70, alignment: .trailing) }
+            }
+        }
+        .task(id: "\(battery.file.highEnergyThreshold)-\(battery.file.includeBackground)") {
+            while !Task.isCancelled {
+                let sample = await Task.detached(priority: .utility) { SystemMonitor.read() }.value
+                let apps = Set(NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.map { Int($0.processIdentifier) })
+                processes = (sample?.processes ?? []).filter { $0.cpu >= battery.file.highEnergyThreshold && (battery.file.includeBackground || apps.contains($0.id)) }
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+            }
+        }
+    }
+}
+
+struct ScheduleView: View {
+    @ObservedObject var battery: BatteryController
+    private let weekdayNames = ["Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"]
+    private let templates: [(String, ScheduledTask)] = [
+        ("Полная зарядка утром в будни", ScheduledTask(hour: 7, minute: 0, weekdays: [2, 3, 4, 5, 6], action: .fullCharge)),
+        ("Обычный режим вечером", ScheduledTask(hour: 21, minute: 0, action: .resume)),
+        ("Калибровка по воскресеньям", ScheduledTask(hour: 10, minute: 0, weekdays: [1], action: .calibrate)),
+        ("Лимит 60% на ночь", ScheduledTask(hour: 23, minute: 0, action: .setLimit(60))),
+    ]
+    private let actions: [TaskAction] = [.fullCharge, .pause, .resume, .discharge, .calibrate, .setLimit(60), .setLimit(80), .blockSleep, .allowSleep, .lowPower(.always), .lowPower(.never)]
+
+    var body: some View {
+        Card(title: "Действия по расписанию", icon: "calendar", tint: Palette.fans) {
+            if battery.file.tasks.isEmpty { Text("Нажмите «+», чтобы добавить задачу, или выберите шаблон.").foregroundStyle(.secondary) }
+            ForEach($battery.file.tasks) { $task in
+                HStack {
+                    Toggle("", isOn: $task.enabled).labelsHidden()
+                    Picker("", selection: $task.action) { ForEach(actions, id: \.self) { Text($0.title).tag($0) } }.labelsHidden().frame(width: 220)
+                    Stepper(String(format: "%02d:%02d", task.hour, task.minute), value: Binding(get: { task.hour * 60 + task.minute }, set: { task.hour = ($0 / 60 + 24) % 24; task.minute = ($0 % 60 + 60) % 60 }), step: 15).monospacedDigit()
+                    ForEach(1...7, id: \.self) { day in
+                        let d = day % 7 + 1 // начинаем неделю с понедельника
+                        Toggle(weekdayNames[d - 1], isOn: Binding(get: { task.weekdays.contains(d) }, set: { if $0 { task.weekdays.insert(d) } else { task.weekdays.remove(d) } }))
+                            .toggleStyle(.button).controlSize(.small)
+                    }
+                    Button { battery.file.tasks.removeAll { $0.id == task.id } } label: { Image(systemName: "trash") }.buttonStyle(.borderless)
+                }
+            }
+            HStack {
+                Button { battery.file.tasks.append(ScheduledTask()) } label: { Image(systemName: "plus") }
+                Menu("Шаблоны") { ForEach(templates, id: \.0) { t in Button(t.0) { var task = t.1; task.id = UUID(); battery.file.tasks.append(task) } } }.frame(width: 140)
+            }
+            Toggle("Автоматически выполнять пропущенные задачи (если Mac спал или был выключен)", isOn: $battery.file.runMissedTasks)
+            Divider()
+            Text("История задач").font(.headline)
+            if battery.file.history.isEmpty { Text("Здесь появятся выполненные задачи.").foregroundStyle(.secondary) }
+            ForEach(battery.file.history.prefix(30)) { run in
+                HStack { Text(run.date.formatted(date: .abbreviated, time: .shortened)).monospacedDigit().foregroundStyle(.secondary); Text(run.title); Spacer(); Text(run.result).foregroundStyle(.secondary) }.font(.callout)
+            }
+        }
+    }
+}
+
+struct CommandsView: View {
+    private let rows: [(String, String)] = [
+        ("full-charge", "Полная зарядка до 100%"), ("pause", "Приостановить зарядку на текущем уровне"),
+        ("resume", "Вернуть обычный режим"), ("discharge", "Разрядить до лимита"), ("calibrate", "Запустить калибровку"),
+        ("limit/60", "Установить лимит заряда (20–100)"), ("sleep/block", "Запретить сон"), ("sleep/allow", "Разрешить сон"),
+        ("lowpower/always", "Энергосбережение: never, always, battery, adapter"),
+    ]
+    private var cli: String { (Bundle.main.executableURL?.path ?? "PandaFanControl") }
+    var body: some View {
+        Card(title: "Команды и ярлыки", icon: "command", tint: Palette.system) {
+            Text("Команды для «Быстрых команд», Терминала и скриптов").font(.headline)
+            Text("В «Быстрых командах» используйте действие «Открыть URL» с адресом ниже или «Запустить shell-скрипт» с командой из второго столбца.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            ForEach(rows, id: \.0) { row in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(row.1)
+                    HStack {
+                        Text("pandacontrol://\(row.0)").textSelection(.enabled).font(.system(.caption, design: .monospaced))
+                        Text("--battery \(row.0.replacingOccurrences(of: "/", with: " "))").textSelection(.enabled).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+                    }
+                }
+                Divider()
+            }
+            Text("Получение данных (только Терминал / shell-скрипт): --battery get-level, get-limit, get-state, get-temp").font(.callout)
+            Text("Путь к программе: \(cli)").font(.system(.caption, design: .monospaced)).textSelection(.enabled).foregroundStyle(.secondary)
+        }
+    }
+}
+
+struct AppearanceView: View {
+    @ObservedObject var battery: BatteryController
+    @ObservedObject private var loginItem = LoginItem.shared
+    var body: some View {
+        Card(title: "Вид и запуск", icon: "paintbrush.fill", tint: Palette.heat) {
+            Text("Строка меню").font(.subheadline.bold()).foregroundStyle(.secondary)
+            Toggle("Показывать температуру", isOn: $battery.file.appearance.temperatureInMenuBar)
+            Toggle("Показывать заряд аккумулятора", isOn: $battery.file.appearance.batteryInMenuBar)
+            Divider()
+            Toggle("Открывать окно при ручном запуске (при входе в систему Panda стартует только в строке меню)", isOn: $battery.file.appearance.openWindowAtLaunch)
+            Toggle("Показывать значок в Dock", isOn: $battery.file.appearance.showDockIcon)
+            Toggle("Открывать Panda при входе в систему", isOn: Binding(get: { loginItem.enabled }, set: { loginItem.set($0) }))
+            Picker("Оформление", selection: $battery.file.appearance.theme) { Text("Системное").tag(0); Text("Светлое").tag(1); Text("Тёмное").tag(2) }
+                .pickerStyle(.segmented).frame(maxWidth: 320)
+            Text("Положение окна запоминается автоматически.").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}

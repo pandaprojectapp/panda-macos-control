@@ -1,0 +1,17 @@
+# Allowlist: this folder also holds private working files that must never be published.
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/Package.swift
+!/build.sh
+!/helper.plist
+!/Sources/
+!/Tests/
+!/Resources/
+!/docs/
+!/tools/
+/tools/*
+!/tools/icon/
+/Resources/AppIcon.iconset/
+.DS_Store

@@ -1,0 +1,462 @@
+import SwiftUI
+import IOKit
+import IOKit.pwr_mgt
+import SMCReader
+
+enum LowPowerMode: String, Codable, CaseIterable {
+    case never, always, battery, adapter
+    var title: String {
+        switch self { case .never: "Никогда"; case .always: "Всегда"; case .battery: "От аккумулятора"; case .adapter: "От сети" }
+    }
+}
+
+enum TaskAction: Codable, Hashable {
+    case setLimit(Int), fullCharge, pause, resume, discharge, calibrate, blockSleep, allowSleep, lowPower(LowPowerMode)
+    var title: String {
+        switch self {
+        case .setLimit(let n): "Лимит заряда \(n)%"
+        case .fullCharge: "Полная зарядка"
+        case .pause: "Приостановить зарядку"
+        case .resume: "Обычный режим"
+        case .discharge: "Разрядка до лимита"
+        case .calibrate: "Калибровка"
+        case .blockSleep: "Запретить сон"
+        case .allowSleep: "Разрешить сон"
+        case .lowPower(let m): "Энергосбережение: \(m.title)"
+        }
+    }
+}
+
+struct ScheduledTask: Codable, Identifiable, Hashable {
+    var id = UUID()
+    var enabled = true
+    var hour = 8
+    var minute = 0
+    var weekdays: Set<Int> = Set(1...7) // Calendar weekday: 1 = воскресенье
+    var action: TaskAction = .fullCharge
+}
+
+struct TaskRun: Codable, Identifiable, Equatable { var id = UUID(); let date: Date; let title: String; let result: String }
+
+struct AppearanceSettings: Codable, Equatable {
+    var showDockIcon = false
+    var batteryInMenuBar = true
+    var temperatureInMenuBar = true
+    var openWindowAtLaunch = true
+    var theme = 0 // 0 система, 1 светлая, 2 тёмная
+}
+
+struct BatteryFile: Codable, Equatable {
+    var charge = ChargeSettings()
+    var mode: ChargeMode = .normal
+    var pauseLevel: Int?
+    var calibration: CalibrationStep?
+    var sleepBlocked = false
+    var sleepResumeLevel = 20
+    var sleepResumeOnUnplug = true
+    var allowDisplaySleep = true
+    var lockOnLidClose = false
+    var muteWhenDisplayOff = false
+    var highEnergyThreshold = 25.0
+    var includeBackground = false
+    var tasks: [ScheduledTask] = []
+    var history: [TaskRun] = []
+    var runMissedTasks = false
+    var lastScheduleCheck: Date?
+    var appearance = AppearanceSettings()
+
+    init() {}
+    // Tolerant decoding: new fields never break an older settings file.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = BatteryFile()
+        func v<T: Decodable>(_ k: CodingKeys, _ fallback: T) -> T { (try? c.decodeIfPresent(T.self, forKey: k)) ?? fallback }
+        charge = v(.charge, d.charge); mode = v(.mode, d.mode); pauseLevel = v(.pauseLevel, d.pauseLevel)
+        calibration = v(.calibration, d.calibration); sleepBlocked = v(.sleepBlocked, d.sleepBlocked)
+        sleepResumeLevel = v(.sleepResumeLevel, d.sleepResumeLevel); sleepResumeOnUnplug = v(.sleepResumeOnUnplug, d.sleepResumeOnUnplug)
+        allowDisplaySleep = v(.allowDisplaySleep, d.allowDisplaySleep); lockOnLidClose = v(.lockOnLidClose, d.lockOnLidClose)
+        muteWhenDisplayOff = v(.muteWhenDisplayOff, d.muteWhenDisplayOff); highEnergyThreshold = v(.highEnergyThreshold, d.highEnergyThreshold)
+        includeBackground = v(.includeBackground, d.includeBackground); tasks = v(.tasks, d.tasks); history = v(.history, d.history)
+        runMissedTasks = v(.runMissedTasks, d.runMissedTasks); lastScheduleCheck = v(.lastScheduleCheck, d.lastScheduleCheck)
+        appearance = v(.appearance, d.appearance)
+    }
+}
+
+struct BatterySample: Identifiable { var id: Date { date }; let date: Date; let level: Int; let temperature: Double?; let watts: Double? }
+
+enum Helper {
+    static let version = "OK PandaFanControlHelper/5"
+    static func request(_ command: String) -> String? { AppState.helperRequest(command) }
+    /// The helper refuses other models (see Sources/Helper/main.c): SMC writes are verified only on this one.
+    static let supported: Bool = {
+        var size = 0
+        sysctlbyname("hw.model", nil, &size, nil, 0)
+        var raw = [CChar](repeating: 0, count: max(size, 1))
+        return sysctlbyname("hw.model", &raw, &size, nil, 0) == 0 && String(cString: raw) == "MacBookPro16,1"
+    }()
+    static let unsupportedText = "Управление вентиляторами и зарядкой пока проверено только на MacBook Pro 16″ (2019, MacBookPro16,1). На этом Mac работает мониторинг: датчики, обороты, процессы и состояние аккумулятора."
+}
+
+@MainActor final class BatteryController: ObservableObject {
+    @Published var file: BatteryFile { didSet { if file != oldFile { save() } } }
+    @Published private(set) var battery: BatterySnapshot?
+    @Published private(set) var smcLimit: Int?
+    @Published private(set) var decision: ChargeDecision?
+    @Published private(set) var helperReady = false
+    @Published private(set) var message: String?
+    @Published private(set) var samples: [BatterySample] = []
+    @Published private(set) var lowPowerBattery: Bool?
+    @Published private(set) var lowPowerAdapter: Bool?
+    private var oldFile: BatteryFile
+    private var inflowAssertion: IOPMAssertionID = 0
+    private var discharging: Bool { inflowAssertion != 0 }
+    private var wasPlugged: Bool?
+    private var assertion: IOPMAssertionID = 0
+    private var assertionDisplay: Bool?
+    private var mutedByUs = false
+    private static let scheduleKey = "lastScheduleCheck"
+    private var timer: Timer?
+    private let queue = DispatchQueue(label: "panda.battery.helper")
+    private var busy = false
+    private let url: URL = {
+        let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/PandaFanControl", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder.appendingPathComponent("battery.json")
+    }()
+
+    init() {
+        let loaded = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(BatteryFile.self, from: $0) } ?? BatteryFile()
+        file = loaded; oldFile = loaded
+        // The schedule cursor lives in UserDefaults: writing battery.json every tick would also redraw the window.
+        if UserDefaults.standard.object(forKey: Self.scheduleKey) == nil { UserDefaults.standard.set(file.lastScheduleCheck ?? Date(), forKey: Self.scheduleKey) }
+        let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in Task { @MainActor in self?.screensSlept() } }
+        center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in Task { @MainActor in self?.screensWoke() } }
+        readLowPower()
+        tick()
+        timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in Task { @MainActor in self?.tick() } }
+    }
+
+    private func save() {
+        oldFile = file
+        do { try JSONEncoder().encode(file).write(to: url, options: .atomic) }
+        catch { message = "Не удалось сохранить настройки аккумулятора: \(error.localizedDescription)" }
+    }
+
+    nonisolated static func readLimit() -> Int? {
+        let c = panda_smc_open(); guard c != 0 else { return nil }; defer { panda_smc_close(c) }
+        var v = PandaSMCValue()
+        guard panda_smc_read(c, Telemetry.code("BCLM"), &v), v.size == 1 else { return nil }
+        return Int(v.bytes.0)
+    }
+
+    var stateTitle: String {
+        guard let battery else { return "Нет данных" }
+        if let step = file.calibration { return "Калибровка: \(step.title)" }
+        if discharging { return "Разрядка" }
+        if decision?.heatPaused == true { return "Пауза из-за температуры" }
+        if battery.charging == true { return "Зарядка" }
+        if battery.pluggedIn, decision?.paused != true, file.mode != .pause, (battery.batteryWatts ?? 0) < -1 {
+            return "Адаптер \(battery.adapterWatts.map { "\($0) Вт " } ?? "")не покрывает потребление — аккумулятор расходуется"
+        }
+        if battery.pluggedIn { return decision?.paused == true || file.mode == .pause ? "Зарядка приостановлена" : "Питание от сети" }
+        return "Работа от аккумулятора"
+    }
+
+    // MARK: Loop
+
+    func tick() {
+        guard let b = BatterySnapshot.read() else { battery = nil; return }
+        battery = b
+        smcLimit = Self.readLimit()
+        if samples.last.map({ Date().timeIntervalSince($0.date) >= 60 }) ?? true {
+            samples.append(BatterySample(date: Date(), level: b.level, temperature: b.temperature, watts: b.batteryWatts))
+            if samples.count > 1440 { samples.removeFirst(samples.count - 1440) }
+        }
+        advanceModes(b)
+        runSchedule()
+        let d = ChargePolicy.decide(file.charge, mode: file.mode, step: file.calibration, pauseLevel: file.pauseLevel,
+                                    level: b.controlLevel, temperature: b.temperature, pluggedIn: b.physicallyConnected,
+                                    wasPaused: decision?.paused ?? false, wasHeatPaused: decision?.heatPaused ?? false)
+        decision = d
+        handleSleep(b)
+        wasPlugged = b.physicallyConnected
+        sync(d)
+    }
+
+    private func advanceModes(_ b: BatterySnapshot) {
+        if let step = file.calibration {
+            switch step {
+            case .chargeFull where b.level >= 100: file.calibration = .dischargeLow
+            case .dischargeLow where b.level <= 10: file.calibration = .rechargeFull
+            case .rechargeFull where b.level >= 100: file.calibration = .dischargeToLimit
+            case .dischargeToLimit where b.controlLevel <= file.charge.limit:
+                file.calibration = nil; file.charge.lastCalibration = Date(); log("Калибровка", "завершена")
+            default: break
+            }
+            return
+        }
+        switch file.mode {
+        case .fullCharge where b.level >= 100 && !b.physicallyConnected: file.mode = .normal
+        case .discharge where b.controlLevel <= file.charge.limit: file.mode = .normal
+        default: break
+        }
+        let weeks = file.charge.calibrationWeeks
+        if weeks > 0, b.physicallyConnected {
+            if let last = file.charge.lastCalibration {
+                if Date().timeIntervalSince(last) >= Double(weeks) * 7 * 86_400 { startCalibration() }
+            } else { file.charge.lastCalibration = Date() }
+        }
+    }
+
+    private func sync(_ d: ChargeDecision) {
+        guard !busy else { return }
+        busy = true
+        setInflowDisabled(d.discharge)
+        let limit = smcLimit
+        let blockSleep = file.sleepBlocked
+        queue.async {
+            let ready = Helper.request("PING") == Helper.version
+            var problems: [String] = []
+            if ready {
+                if limit != d.limit, Helper.request("LIMIT \(d.limit)") != "OK limit" { problems.append("лимит не записан") }
+                // Lease renewal: the helper re-enables sleep itself if the app stops answering.
+                if blockSleep, Helper.request("SLEEPBLOCK 1") != "OK sleep" { problems.append("запрет сна не применён") }
+            }
+            DispatchQueue.main.async {
+                self.busy = false
+                self.helperReady = ready
+                self.message = !Helper.supported ? Helper.unsupportedText : ready ? (problems.isEmpty ? nil : "Помощник: " + problems.joined(separator: ", ") + ".") : "Системный помощник не установлен или устарел — установите его в разделе «Батарея и питание → Лимит заряда»."
+            }
+        }
+    }
+
+    /// macOS's private "DisableInflow" assertion runs the Mac from the battery while the adapter stays plugged in.
+    /// It belongs to this process, so macOS drops it automatically if Panda quits or crashes.
+    private func setInflowDisabled(_ on: Bool) {
+        if on, inflowAssertion == 0 {
+            var id: IOPMAssertionID = 0
+            if IOPMAssertionCreateWithName("DisableInflow" as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), "Panda: разрядка до лимита" as CFString, &id) == kIOReturnSuccess {
+                inflowAssertion = id
+            } else { message = "macOS отклонила разрядку от сети." }
+        } else if !on, inflowAssertion != 0 {
+            IOPMAssertionRelease(inflowAssertion); inflowAssertion = 0
+        }
+    }
+
+    // MARK: Actions
+
+    func setMode(_ mode: ChargeMode) {
+        file.calibration = nil
+        file.pauseLevel = mode == .pause ? battery?.controlLevel : nil
+        file.mode = mode
+        soon()
+    }
+    func startCalibration() { file.mode = .normal; file.calibration = .chargeFull; log("Калибровка", "запущена"); soon() }
+    func stopCalibration() { file.calibration = nil; soon() }
+    private func soon() { DispatchQueue.main.async { self.tick() } }
+
+    func setSleepBlocked(_ on: Bool) {
+        file.sleepBlocked = on
+        if !on { queue.async { _ = Helper.request("SLEEPBLOCK 0") } }
+        soon()
+    }
+
+    private func handleSleep(_ b: BatterySnapshot) {
+        if file.sleepBlocked {
+            let unplugged = wasPlugged == true && !b.physicallyConnected
+            if (!b.physicallyConnected && b.level <= file.sleepResumeLevel) || (file.sleepResumeOnUnplug && unplugged) {
+                setSleepBlocked(false); log("Сон", "снова разрешён автоматически"); return
+            }
+        }
+        let wanted: Bool? = file.sleepBlocked ? file.allowDisplaySleep : nil
+        guard wanted != assertionDisplay else { return }
+        if assertion != 0 { IOPMAssertionRelease(assertion); assertion = 0 }
+        assertionDisplay = wanted
+        guard let allowDisplay = wanted else { return }
+        let type = allowDisplay ? kIOPMAssertionTypePreventUserIdleSystemSleep : kIOPMAssertionTypePreventUserIdleDisplaySleep
+        IOPMAssertionCreateWithName(type as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), "Panda: сон запрещён" as CFString, &assertion)
+    }
+
+    private func screensSlept() {
+        guard file.sleepBlocked else { return }
+        if file.muteWhenDisplayOff, !Self.outputMuted() { Self.osascript("set volume with output muted"); mutedByUs = true }
+        if file.lockOnLidClose, Self.clamshellClosed() { Self.lockScreen() }
+    }
+    private func screensWoke() {
+        if mutedByUs { Self.osascript("set volume without output muted"); mutedByUs = false }
+    }
+
+    func setLowPower(_ mode: LowPowerMode) {
+        let (b, a) = (mode == .always || mode == .battery, mode == .always || mode == .adapter)
+        queue.async {
+            let ok = Helper.request("LOWPOWER b \(b ? 1 : 0)") == "OK lowpower" && Helper.request("LOWPOWER c \(a ? 1 : 0)") == "OK lowpower"
+            DispatchQueue.main.async {
+                if !ok { self.message = "Не удалось изменить режим энергосбережения: нужен системный помощник." }
+                self.readLowPower()
+            }
+        }
+    }
+
+    var lowPowerMode: LowPowerMode? {
+        guard let b = lowPowerBattery, let a = lowPowerAdapter else { return nil }
+        return b && a ? .always : b ? .battery : a ? .adapter : .never
+    }
+
+    func readLowPower() {
+        let text = Self.run("/usr/bin/pmset", ["-g", "custom"]) ?? ""
+        var section = ""
+        for line in text.split(separator: "\n") {
+            if line.hasSuffix(":") { section = String(line) }
+            let parts = line.split(whereSeparator: \.isWhitespace)
+            guard parts.count == 2, parts[0] == "lowpowermode" else { continue }
+            if section.hasPrefix("Battery") { lowPowerBattery = parts[1] == "1" }
+            if section.hasPrefix("AC") { lowPowerAdapter = parts[1] == "1" }
+        }
+    }
+
+    // MARK: Schedule
+
+    func perform(_ action: TaskAction) -> String {
+        switch action {
+        case .setLimit(let n): file.charge.limit = min(100, max(20, n)); file.charge.enabled = true; setMode(.normal)
+        case .fullCharge: setMode(.fullCharge)
+        case .pause: setMode(.pause)
+        case .resume: setMode(.normal)
+        case .discharge: setMode(.discharge)
+        case .calibrate: startCalibration()
+        case .blockSleep: setSleepBlocked(true)
+        case .allowSleep: setSleepBlocked(false)
+        case .lowPower(let m): setLowPower(m)
+        }
+        return "выполнено"
+    }
+
+    private func runSchedule() {
+        let now = Date(), since = UserDefaults.standard.object(forKey: Self.scheduleKey) as? Date ?? now
+        UserDefaults.standard.set(now, forKey: Self.scheduleKey)
+        guard now > since else { return }
+        let calendar = Calendar.current
+        for task in file.tasks where task.enabled {
+            var cursor = since
+            var due: Date?
+            while let next = calendar.nextDate(after: cursor, matching: DateComponents(hour: task.hour, minute: task.minute), matchingPolicy: .nextTime), next <= now {
+                if task.weekdays.contains(calendar.component(.weekday, from: next)) { due = next }
+                cursor = next
+            }
+            guard let due else { continue }
+            if now.timeIntervalSince(due) <= 180 || file.runMissedTasks { log(task.action.title, perform(task.action)) }
+            else { log(task.action.title, "пропущено") }
+        }
+    }
+
+    private func log(_ title: String, _ result: String) {
+        file.history.insert(TaskRun(date: Date(), title: title, result: result), at: 0)
+        if file.history.count > 100 { file.history.removeLast(file.history.count - 100) }
+    }
+
+    // MARK: URL scheme / Shortcuts
+
+    func handle(_ url: URL) {
+        let parts = ([url.host ?? ""] + url.pathComponents.filter { $0 != "/" }).filter { !$0.isEmpty }
+        let action: TaskAction?
+        switch parts.first {
+        case "full-charge": action = .fullCharge
+        case "pause": action = .pause
+        case "resume": action = .resume
+        case "discharge": action = .discharge
+        case "calibrate": action = .calibrate
+        case "limit": action = parts.count > 1 ? Int(parts[1]).map(TaskAction.setLimit) : nil
+        case "sleep": action = parts.count > 1 ? (parts[1] == "block" ? .blockSleep : .allowSleep) : nil
+        case "lowpower": action = parts.count > 1 ? LowPowerMode(rawValue: parts[1]).map(TaskAction.lowPower) : nil
+        default: action = nil
+        }
+        if let action { log(action.title, perform(action)) } else { message = "Неизвестная команда: \(url.absoluteString)" }
+    }
+
+    // MARK: Helper installation
+
+    func installHelper(completion: @escaping (String?) -> Void) {
+        guard Helper.supported else { return completion(Helper.unsupportedText) }
+        let contents = Bundle.main.bundleURL.appendingPathComponent("Contents")
+        let binary = contents.appendingPathComponent("Library/PrivilegedHelperTools/local.pandafancontrol.helper").path
+        let plist = contents.appendingPathComponent("Resources/local.pandafancontrol.helper.plist").path
+        guard FileManager.default.fileExists(atPath: binary), FileManager.default.fileExists(atPath: plist) else { return completion("Помощник не найден внутри приложения — пересоберите build.sh.") }
+        func q(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        let script = [
+            "/bin/launchctl bootout system/local.pandafancontrol.helper 2>/dev/null; true",
+            "/usr/bin/install -o root -g wheel -m 755 \(q(binary)) /Library/PrivilegedHelperTools/local.pandafancontrol.helper",
+            "/usr/bin/install -o root -g wheel -m 644 \(q(plist)) /Library/LaunchDaemons/local.pandafancontrol.helper.plist",
+            "/bin/launchctl bootstrap system /Library/LaunchDaemons/local.pandafancontrol.helper.plist",
+        ].joined(separator: " && ")
+        let apple = "do shell script \"" + script.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\" with administrator privileges"
+        DispatchQueue.global().async {
+            let output = Self.run("/usr/bin/osascript", ["-e", apple], includeErrors: true)
+            Thread.sleep(forTimeInterval: 1)
+            let ok = Helper.request("PING") == Helper.version
+            DispatchQueue.main.async {
+                completion(ok ? nil : "Помощник не запустился. \(output ?? "")")
+                self.tick()
+            }
+        }
+    }
+
+    // MARK: System glue
+
+    nonisolated static func run(_ path: String, _ args: [String], includeErrors: Bool = false) -> String? {
+        let p = Process(), pipe = Pipe()
+        p.executableURL = URL(fileURLWithPath: path); p.arguments = args
+        p.standardOutput = pipe; p.standardError = includeErrors ? pipe : FileHandle.nullDevice
+        do { try p.run() } catch { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return p.terminationStatus == 0 || includeErrors ? text : nil
+    }
+    private static func osascript(_ source: String) { _ = run("/usr/bin/osascript", ["-e", source]) }
+    private static func outputMuted() -> Bool { run("/usr/bin/osascript", ["-e", "output muted of (get volume settings)"]) == "true" }
+    private static func clamshellClosed() -> Bool {
+        let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard root != 0 else { return false }
+        defer { IOObjectRelease(root) }
+        return IORegistryEntryCreateCFProperty(root, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool ?? false
+    }
+    private static func lockScreen() {
+        // shortcut: private login.framework symbol, the same one the Control Center lock button uses; replace if Apple removes it.
+        guard let handle = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_NOW),
+              let symbol = dlsym(handle, "SACLockScreenImmediate") else { return }
+        typealias Lock = @convention(c) () -> Int32
+        _ = unsafeBitCast(symbol, to: Lock.self)()
+    }
+}
+
+/// Command line entry point used by Shortcuts' “Run Shell Script” and the Terminal.
+enum BatteryCLI {
+    static func run(_ args: [String]) -> Int32 {
+        guard let command = args.first else { return usage() }
+        switch command {
+        case "get-level":
+            guard let b = BatterySnapshot.read() else { return fail("Аккумулятор недоступен") }
+            print(b.level)
+        case "get-limit":
+            guard let limit = BatteryController.readLimit() else { return fail("Не удалось прочитать лимит из SMC") }
+            print(limit)
+        case "get-temp":
+            guard let t = BatterySnapshot.read()?.temperature else { return fail("Температура недоступна") }
+            print(String(format: "%.1f", t))
+        case "get-state":
+            guard let b = BatterySnapshot.read() else { return fail("Аккумулятор недоступен") }
+            print(b.charging == true ? "Зарядка" : b.pluggedIn ? "Питание от сети, зарядка не идёт" : "Разрядка")
+        case "full-charge", "pause", "resume", "discharge", "calibrate", "limit", "sleep", "lowpower":
+            guard let url = URL(string: "pandacontrol://" + args.joined(separator: "/")) else { return usage() }
+            // The running app owns the charge policy; the URL launches it if needed.
+            guard NSWorkspace.shared.open(url) else { return fail("Не удалось передать команду в Panda MacOS Control") }
+        default: return usage()
+        }
+        return 0
+    }
+    private static func usage() -> Int32 {
+        fail("Использование: --battery get-level|get-limit|get-temp|get-state|full-charge|pause|resume|discharge|calibrate|limit N|sleep block|allow|lowpower never|always|battery|adapter")
+    }
+    private static func fail(_ text: String) -> Int32 { FileHandle.standardError.write(Data((text + "\n").utf8)); return 1 }
+}
