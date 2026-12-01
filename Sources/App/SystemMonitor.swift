@@ -91,6 +91,43 @@ struct BatterySnapshot {
     var adapterVoltage: Double? = nil
     var adapterCurrent: Double? = nil
 
+    /// Warning when the connected charger cannot power this Mac properly; nil when it is fine or unknown.
+    var adapterProblem: String? {
+        guard physicallyConnected else { return nil }
+        return Self.adapterProblem(watts: adapterWatts, voltage: adapterVoltage, model: Self.model)
+    }
+
+    /// Stock charger watts of Intel MacBooks (USB-C era). Unknown models fall back to 30 W, the smallest Apple charger.
+    static let stockWatts: [String: Int] = [
+        "MacBookPro16,1": 96, "MacBookPro16,4": 96, "MacBookPro15,1": 87, "MacBookPro15,3": 87,
+        "MacBookPro16,2": 61, "MacBookPro16,3": 61, "MacBookPro15,2": 61, "MacBookPro15,4": 61,
+        "MacBookPro14,3": 87, "MacBookPro14,2": 61, "MacBookPro14,1": 61, "MacBookPro13,3": 87,
+        "MacBookPro13,2": 61, "MacBookPro13,1": 61, "MacBookAir8,1": 30, "MacBookAir8,2": 30, "MacBookAir9,1": 30,
+    ]
+
+    static func adapterProblem(watts: Int?, voltage: Double?, model: String) -> String? {
+        guard let watts, watts > 0 else { return nil }
+        let stock = stockWatts[model] ?? 30
+        // USB-C chargers that only offer 5/9/12 V cannot feed a MacBook: it charges barely or not at all.
+        if let voltage, voltage > 0, voltage < 14 {
+            return String(format: "Адаптер выдаёт только %.0f В — для Mac нужно 15–20 В. Зарядка почти не идёт. Нужен адаптер USB-C Power Delivery на %d Вт или больше.", voltage, stock)
+        }
+        if Double(watts) < Double(stock) * 0.6 {
+            return "Адаптер на \(watts) Вт слишком слабый (штатный — \(stock) Вт): под нагрузкой Mac будет разряжаться даже на зарядке."
+        }
+        if watts < stock - 5 {
+            return "Адаптер на \(watts) Вт слабее штатного (\(stock) Вт): заряд идёт медленнее, а под тяжёлой нагрузкой может падать."
+        }
+        return nil
+    }
+
+    static let model: String = {
+        var size = 0
+        sysctlbyname("hw.model", nil, &size, nil, 0)
+        var raw = [CChar](repeating: 0, count: max(size, 1))
+        return sysctlbyname("hw.model", &raw, &size, nil, 0) == 0 ? String(cString: raw) : ""
+    }()
+
     var healthPercent: Int? {
         guard let designCapacity, designCapacity > 0, let fullCapacity else { return nil }
         return Int((100 * Double(fullCapacity) / Double(designCapacity)).rounded())

@@ -17,6 +17,14 @@ import Foundation
         precondition(sample.processes[0].memory == "2.0G" && sample.processes[1].memory == "900M")
         precondition(sample.processes[0].memoryBytes > sample.processes[1].memoryBytes)
         precondition(SystemMonitor.parse("", samplerPID: 42) == nil)
+        let mbp = "MacBookPro16,1"
+        precondition(BatterySnapshot.adapterProblem(watts: 96, voltage: 20, model: mbp) == nil)
+        precondition(BatterySnapshot.adapterProblem(watts: 94, voltage: 20, model: mbp) == nil) // reported a bit below the label
+        precondition(BatterySnapshot.adapterProblem(watts: 87, voltage: 20, model: mbp)?.contains("слабее") == true)
+        precondition(BatterySnapshot.adapterProblem(watts: 45, voltage: 20, model: mbp)?.contains("слишком слабый") == true)
+        precondition(BatterySnapshot.adapterProblem(watts: 18, voltage: 9, model: mbp)?.contains("9 В") == true)
+        precondition(BatterySnapshot.adapterProblem(watts: 30, voltage: 20, model: "MacBookAir9,1") == nil)
+        precondition(BatterySnapshot.adapterProblem(watts: nil, voltage: nil, model: mbp) == nil)
         _ = SystemMonitor.cpuLoad()
         Thread.sleep(forTimeInterval: 0.3)
         if let load = SystemMonitor.cpuLoad() { precondition((0...100).contains(load)) }

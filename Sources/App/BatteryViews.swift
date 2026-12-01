@@ -105,6 +105,10 @@ struct BatteryDashboard: View {
                     Row(name: "Мощность", value: b?.adapterWatts.map { "\($0) Вт" } ?? "—")
                     Row(name: "Напряжение", value: b?.adapterVoltage.map { String(format: "%.1f В", $0) } ?? "—")
                     Row(name: "Ток", value: b?.adapterCurrent.map { String(format: "%.2f А", $0) } ?? "—")
+                    if let problem = b?.adapterProblem {
+                        Label(problem, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }.fixedSize(horizontal: false, vertical: true)
             HStack(alignment: .top, spacing: 12) {
