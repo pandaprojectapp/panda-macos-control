@@ -395,7 +395,10 @@ enum DashboardPanel: String, CaseIterable {
         menu.addItem(.separator())
         menu.addItem(withTitle: "Перезапустить", action: #selector(restart), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Выйти", action: #selector(quit), keyEquivalent: "").target = self
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.minY), in: sender)
+        // Let the status bar place the menu: a manual popUp sometimes opens it too high, with a scroll arrow.
+        statusItem?.menu = menu
+        sender.performClick(nil)
+        statusItem?.menu = nil
     }
 
     @objc private func selectProfile(_ sender: NSMenuItem) {
