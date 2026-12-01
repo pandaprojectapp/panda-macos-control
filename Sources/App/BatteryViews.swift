@@ -62,6 +62,7 @@ struct BatteryView: View {
                 .padding(16).frame(maxWidth: .infinity, alignment: .leading)
                 .animation(.easeInOut(duration: 0.2), value: section)
             }
+            .id(section) // the scroll position lives in the ScrollView: a new one per section starts at the top
         }
     }
 }
@@ -85,7 +86,7 @@ struct BatteryDashboard: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top, spacing: 12) {
                 Card(title: "Уровень заряда", icon: "battery.100") {
-                    HStack { Spacer(); BatteryRing(level: b?.level, limit: battery.file.charge.limit, charging: b?.charging == true); Spacer() }
+                    HStack { Spacer(); BatteryRing(level: b?.level, limit: battery.file.charge.enabled ? battery.file.charge.limit : nil, charging: b?.charging == true); Spacer() }
                     Text(battery.stateTitle).font(.callout.weight(.semibold)).frame(maxWidth: .infinity)
                     Row(name: "Лимит в SMC", value: battery.smcLimit.map { "\($0)%" } ?? "—")
                     Row(name: "Заряд по данным контроллера", value: b?.rawLevel.map { "\($0)%" } ?? "—")
@@ -114,6 +115,7 @@ struct BatteryDashboard: View {
                         LineMark(x: .value("Время", $0.date), y: .value("°C", $0.temperature ?? 0)).interpolationMethod(.catmullRom).foregroundStyle(Palette.heat)
                     }
                     .frame(height: 110)
+                    .overlay { if battery.samples.count < 2 { Text("График появится через минуту").font(.caption).foregroundStyle(.secondary) } }
                 }
                 Card(title: "Энергопотребление", icon: "bolt.fill", tint: Palette.system) {
                     Text(b?.batteryWatts.map { String(format: "%+.1f Вт", $0) } ?? "—").font(.system(.title, design: .rounded).bold()).monospacedDigit()
@@ -122,6 +124,7 @@ struct BatteryDashboard: View {
                         LineMark(x: .value("Время", $0.date), y: .value("Вт", $0.watts ?? 0)).interpolationMethod(.catmullRom).foregroundStyle(Palette.system)
                     }
                     .frame(height: 92)
+                    .overlay { if battery.samples.count < 2 { Text("График появится через минуту").font(.caption).foregroundStyle(.secondary) } }
                 }
             }.fixedSize(horizontal: false, vertical: true)
             Card(title: "Уровень заряда за сеанс", icon: "chart.xyaxis.line") {
@@ -132,6 +135,7 @@ struct BatteryDashboard: View {
                     RuleMark(y: .value("Лимит", battery.file.charge.limit)).foregroundStyle(.orange).lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
                 }
                 .chartYScale(domain: 0...100).frame(height: 120)
+                .overlay { if battery.samples.count < 2 { Text("График появится через минуту").font(.caption).foregroundStyle(.secondary) } }
             }
             HStack(spacing: 12) {
                 Card(title: "Калибровка", icon: "slider.horizontal.3", tint: Palette.fans) {
@@ -170,6 +174,10 @@ struct ChargingSettingsView: View {
                 Button("Обычный режим") { battery.setMode(.normal) }.disabled(battery.file.mode == .normal)
             }
             .buttonStyle(.bordered)
+            .disabled(!battery.file.charge.enabled)
+            if !battery.file.charge.enabled {
+                Text("Включите «Управлять зарядкой», чтобы использовать лимит и режимы. Сейчас Mac заряжается до 100%, как обычно.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
           }
           Card(title: "Бережная зарядка", icon: "sparkles", tint: Palette.fans) {
             Toggle("Автоматическая разрядка до лимита при подключённом адаптере", isOn: $battery.file.charge.autoDischarge)

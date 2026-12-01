@@ -148,7 +148,7 @@ struct RangeBar: View {
 /// Ring gauge for battery level with a tick at the charge limit.
 struct BatteryRing: View {
     let level: Int?
-    let limit: Int
+    let limit: Int?
     let charging: Bool
     var body: some View {
         ZStack {
@@ -159,12 +159,12 @@ struct BatteryRing: View {
                 .rotationEffect(.degrees(-90))
                 .animation(.easeOut(duration: 0.8), value: level)
             Capsule().fill(Color.orange).frame(width: 4, height: 20)
-                .offset(y: -62).rotationEffect(.degrees(Double(limit) * 3.6))
-                .help("Лимит заряда \(limit)%")
+                .offset(y: -62).rotationEffect(.degrees(Double(limit ?? 0) * 3.6)).opacity(limit == nil ? 0 : 1)
+                .help(limit.map { "Лимит заряда \($0)%" } ?? "Управление зарядкой выключено")
             VStack(spacing: 0) {
                 if charging { Image(systemName: "bolt.fill").foregroundStyle(.yellow) }
                 Text(level.map { "\($0)%" } ?? "—").font(.system(size: 30, weight: .bold, design: .rounded)).monospacedDigit()
-                Text("лимит \(limit)%").font(.caption).foregroundStyle(.secondary)
+                Text(limit.map { "лимит \($0)%" } ?? "лимит выкл.").font(.caption).foregroundStyle(.secondary)
             }
         }
         .frame(width: 124, height: 124)

@@ -194,16 +194,22 @@ enum SystemMonitor {
     private static let lock = NSLock()
     /// Whole-machine CPU busy % since the previous call (Activity Monitor style).
     static func cpuLoad() -> Double? {
-        var info = host_cpu_load_info()
-        var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info>.size / MemoryLayout<integer_t>.size)
-        let result = withUnsafeMutablePointer(to: &info) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, $0, &count) } }
-        guard result == KERN_SUCCESS else { return nil }
-        let ticks = [info.cpu_ticks.0, info.cpu_ticks.1, info.cpu_ticks.2, info.cpu_ticks.3] // user, system, idle, nice
+        lock.lock(); let primed = previousTicks != nil; lock.unlock()
+        if !primed { _ = cpuTicks().map { t in lock.lock(); previousTicks = t; lock.unlock() }; usleep(250_000) } // first open shows a number, not "—"
+        guard let ticks = cpuTicks() else { return nil }
         lock.lock(); let previous = previousTicks; previousTicks = ticks; lock.unlock()
         guard let old = previous else { return nil }
         let delta = zip(ticks, old).map { Double($0 &- $1) }
         let total = delta.reduce(0, +)
         return total > 0 ? 100 * (total - delta[2]) / total : nil
+    }
+
+    private static func cpuTicks() -> [UInt32]? {
+        var info = host_cpu_load_info()
+        var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, $0, &count) } }
+        guard result == KERN_SUCCESS else { return nil }
+        return [info.cpu_ticks.0, info.cpu_ticks.1, info.cpu_ticks.2, info.cpu_ticks.3] // user, system, idle, nice
     }
 
     static func memoryUsage() -> MemoryUsage? {

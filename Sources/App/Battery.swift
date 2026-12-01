@@ -169,9 +169,9 @@ enum Helper {
         guard let b = BatterySnapshot.read() else { battery = nil; return }
         battery = b
         smcLimit = Self.readLimit()
-        if samples.last.map({ Date().timeIntervalSince($0.date) >= 60 }) ?? true {
+        if samples.last.map({ Date().timeIntervalSince($0.date) >= 30 }) ?? true { // 30 s: charts fill up quickly, 2880 points = 24 h
             samples.append(BatterySample(date: Date(), level: b.level, temperature: b.temperature, watts: b.batteryWatts))
-            if samples.count > 1440 { samples.removeFirst(samples.count - 1440) }
+            if samples.count > 2880 { samples.removeFirst(samples.count - 2880) }
         }
         advanceModes(b)
         runSchedule()
@@ -241,7 +241,7 @@ enum Helper {
     private func setInflowDisabled(_ on: Bool) {
         if on, inflowAssertion == 0 {
             var id: IOPMAssertionID = 0
-            if IOPMAssertionCreateWithName("DisableInflow" as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), "Panda: разрядка до лимита" as CFString, &id) == kIOReturnSuccess {
+            if IOPMAssertionCreateWithName("DisableInflow" as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), "Panda MacOS Control: discharging to limit" as CFString, &id) == kIOReturnSuccess {
                 inflowAssertion = id
             } else { message = "macOS отклонила разрядку от сети." }
         } else if !on, inflowAssertion != 0 {
@@ -280,7 +280,7 @@ enum Helper {
         assertionDisplay = wanted
         guard let allowDisplay = wanted else { return }
         let type = allowDisplay ? kIOPMAssertionTypePreventUserIdleSystemSleep : kIOPMAssertionTypePreventUserIdleDisplaySleep
-        IOPMAssertionCreateWithName(type as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), "Panda: сон запрещён" as CFString, &assertion)
+        IOPMAssertionCreateWithName(type as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), "Panda MacOS Control: sleep blocked" as CFString, &assertion)
     }
 
     private func screensSlept() {
