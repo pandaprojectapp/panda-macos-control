@@ -467,37 +467,59 @@ private struct PeriodRow: View {
     }
 }
 
-/// A week at a glance: one 24-hour strip per day (Пн–Вс) with the limit periods in colour
-/// and one-shot actions as dots; today is highlighted and carries a "now" marker.
+/// A week at a glance, like a calendar's week view: days across the top, time running down each column
+/// (00 at the top, 24 at the bottom). Limit periods are coloured blocks, one-shot actions are dots,
+/// today is highlighted and carries a "now" line.
 private struct WeekCalendar: View {
     let periods: [LimitPeriod]
     let tasks: [ScheduledTask]
     let baseLimit: Int?
     let color: (LimitPeriod) -> Color
+    private let height: CGFloat = 170
+    private let axis: CGFloat = 30
 
     var body: some View {
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: Date())
         let weekday = calendar.component(.weekday, from: today)
         let monday = calendar.date(byAdding: .day, value: -((weekday + 5) % 7), to: today) ?? today
+        let days = (0..<7).map { calendar.date(byAdding: .day, value: $0, to: monday) ?? monday }
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Spacer().frame(width: 34)
-                HStack { ForEach(["0", "6", "12", "18", "24"], id: \.self) { Text($0); if $0 != "24" { Spacer() } } }
-                    .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+            HStack(spacing: 0) {
+                Spacer().frame(width: axis)
+                ForEach(days, id: \.self) { day in
+                    let isToday = day == today
+                    Text(ScheduleView.weekdayNames[calendar.component(.weekday, from: day) - 1])
+                        .font(.caption.weight(isToday ? .bold : .medium))
+                        .foregroundStyle(isToday ? Color.white : Color.secondary)
+                        .frame(width: 36, height: 20)
+                        .background { if isToday { Capsule().fill(Palette.fans) } }
+                        .frame(maxWidth: .infinity)
+                }
             }
-            ForEach(0..<7, id: \.self) { offset in
-                let day = calendar.date(byAdding: .day, value: offset, to: monday) ?? monday
-                DayStrip(day: day, isToday: day == today, periods: periods, tasks: tasks, baseLimit: baseLimit, color: color)
+            HStack(alignment: .top, spacing: 0) {
+                ZStack(alignment: .topTrailing) {
+                    ForEach([0, 6, 12, 18, 24], id: \.self) { hour in
+                        Text(String(format: "%02d", hour)).font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                            .offset(y: height * CGFloat(hour) / 24 - 7)
+                    }
+                }
+                .frame(width: axis - 6, height: height, alignment: .topTrailing)
+                .padding(.trailing, 6)
+                ForEach(days, id: \.self) { day in
+                    DayColumn(day: day, isToday: day == today, periods: periods, tasks: tasks, baseLimit: baseLimit, color: color)
+                        .frame(maxWidth: .infinity).frame(height: height).padding(.horizontal, 3)
+                }
             }
             HStack(spacing: 12) {
-                legend(DayStrip.baseColor(baseLimit), baseLimit.map { "основной лимит · \($0)%" } ?? "без лимита")
+                legend(DayColumn.baseColor(baseLimit), baseLimit.map { "основной лимит · \($0)%" } ?? "без лимита")
                 ForEach(periods.filter(\.enabled)) { p in legend(color(p), "\(p.name) · \(p.limit)%") }
                 if tasks.contains(where: \.enabled) {
                     HStack(spacing: 4) { Circle().fill(.white).overlay(Circle().strokeBorder(.purple, lineWidth: 2)).frame(width: 9, height: 9); Text("разовое действие") }
                 }
             }
             .font(.caption)
+            .padding(.top, 4)
         }
     }
 
@@ -506,7 +528,7 @@ private struct WeekCalendar: View {
     }
 }
 
-private struct DayStrip: View {
+private struct DayColumn: View {
     let day: Date
     let isToday: Bool
     let periods: [LimitPeriod]
@@ -520,47 +542,42 @@ private struct DayStrip: View {
         let weekday = Calendar.current.component(.weekday, from: day)
         let slots = (0..<96).map { LimitPeriod.active(periods, at: day.addingTimeInterval(Double($0) * 900)) } // 15-minute steps
         let dayTasks = tasks.filter { $0.enabled && $0.weekdays.contains(weekday) }
-        HStack(spacing: 8) {
-            Text(ScheduleView.weekdayNames[weekday - 1])
-                .font(.caption.weight(isToday ? .bold : .medium))
-                .foregroundStyle(isToday ? Color.white : Color.secondary)
-                .frame(width: 34, height: 20)
-                .background { if isToday { Capsule().fill(Palette.fans) } }
-            GeometryReader { g in
-                ZStack(alignment: .leading) {
-                    Canvas { ctx, size in
-                        let w = size.width / 96
-                        // Merge equal neighbouring slots into one block, labelled when it is wide enough.
-                        var i = 0
-                        while i < slots.count {
-                            var j = i
-                            while j + 1 < slots.count, slots[j + 1]?.id == slots[i]?.id { j += 1 }
-                            let rect = CGRect(x: Double(i) * w, y: 0, width: Double(j - i + 1) * w, height: size.height)
-                            ctx.fill(Path(rect), with: .color(slots[i].map(color) ?? Self.baseColor(baseLimit)))
-                            if let limit = slots[i]?.limit ?? baseLimit, rect.width > 34 {
-                                ctx.draw(Text("\(limit)%").font(.system(size: 9, weight: .bold, design: .rounded))
-                                    .foregroundColor(slots[i] == nil ? .secondary : .white), at: CGPoint(x: rect.midX, y: rect.midY))
-                            }
-                            i = j + 1
+        GeometryReader { g in
+            ZStack(alignment: .topLeading) {
+                Canvas { ctx, size in
+                    let h = size.height / 96
+                    ctx.fill(Path(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: 6), with: .color(Self.baseColor(baseLimit)))
+                    for hour in [6, 12, 18] {
+                        ctx.fill(Path(CGRect(x: 0, y: size.height * Double(hour) / 24, width: size.width, height: 0.5)), with: .color(.primary.opacity(0.12)))
+                    }
+                    // Merge equal neighbouring slots into one block, labelled when it is tall enough.
+                    var i = 0
+                    while i < slots.count {
+                        var j = i
+                        while j + 1 < slots.count, slots[j + 1]?.id == slots[i]?.id { j += 1 }
+                        let rect = CGRect(x: 0, y: Double(i) * h, width: size.width, height: Double(j - i + 1) * h)
+                        if let p = slots[i] {
+                            ctx.fill(Path(roundedRect: rect.insetBy(dx: 0, dy: 0.5), cornerRadius: 6), with: .color(color(p)))
                         }
-                    }
-                    .clipShape(RoundedRectangle(cornerRadius: 5))
-                    if isToday {
-                        let now = Date().timeIntervalSince(day) / 86_400
-                        Capsule().fill(Color.primary).frame(width: 2, height: g.size.height + 6).offset(x: now * g.size.width - 1)
-                    }
-                    ForEach(dayTasks) { task in
-                        Circle().fill(.white).overlay(Circle().strokeBorder(.purple, lineWidth: 2)).frame(width: 10, height: 10)
-                            .offset(x: Double(task.hour * 60 + task.minute) / 1440 * g.size.width - 5)
-                            .help(String(format: "%02d:%02d — ", task.hour, task.minute) + task.action.title)
+                        if let limit = slots[i]?.limit ?? baseLimit, rect.height > 16 {
+                            ctx.draw(Text("\(limit)%").font(.system(size: 10, weight: .bold, design: .rounded))
+                                .foregroundColor(slots[i] == nil ? .secondary : .white), at: CGPoint(x: rect.midX, y: rect.midY))
+                        }
+                        i = j + 1
                     }
                 }
-                .frame(maxHeight: .infinity)
+                if isToday {
+                    let now = Date().timeIntervalSince(day) / 86_400
+                    Capsule().fill(Color.primary).frame(width: g.size.width + 6, height: 2).offset(x: -3, y: now * g.size.height - 1)
+                }
+                ForEach(dayTasks) { task in
+                    Circle().fill(.white).overlay(Circle().strokeBorder(.purple, lineWidth: 2)).frame(width: 10, height: 10)
+                        .offset(x: g.size.width - 13, y: Double(task.hour * 60 + task.minute) / 1440 * g.size.height - 5)
+                        .help(String(format: "%02d:%02d — ", task.hour, task.minute) + task.action.title)
+                }
             }
-            .frame(height: 18)
         }
-        .padding(.vertical, 1)
-        .opacity(isToday ? 1 : 0.85)
+        .opacity(isToday ? 1 : 0.9)
     }
 }
 
