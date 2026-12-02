@@ -31,7 +31,7 @@ struct BatteryView: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            List(BatterySection.allCases, selection: $section) { item in
+            List(BatterySection.allCases.filter { $0 != .schedule || battery.file.charge.enabled }, selection: $section) { item in
                 Label {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(item.rawValue).font(.callout.weight(.semibold))
@@ -41,6 +41,7 @@ struct BatteryView: View {
                 .padding(.vertical, 3).tag(item)
             }
                 .listStyle(.sidebar).scrollContentBackground(.hidden).frame(width: 250)
+                .onChange(of: battery.file.charge.enabled) { if !$0 && section == .schedule { section = .charging } }
                 .background(.thinMaterial)
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
@@ -162,6 +163,9 @@ struct ChargingSettingsView: View {
     @State private var installError: String?
     /// A slider value being dragged during a schedule period; the question comes when the drag ends.
     @State private var draft: Int?
+    /// The limit in force now: the schedule's while a period runs, otherwise the main one.
+    private var shown: Int { battery.activePeriod?.limit ?? battery.file.charge.limit }
+
     /// Applies a change at once, or asks first when a schedule period is in force.
     private func request(limit: Int? = nil, enabled: Bool? = nil) {
         LimitPrompt.change(battery, limit: limit, enabled: enabled)
@@ -171,23 +175,22 @@ struct ChargingSettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
           Card(title: "Лимит заряда", icon: "battery.75") {
-            Toggle("Управлять зарядкой", isOn: Binding(get: { battery.file.charge.enabled }, set: { on in
-                if on { battery.changeMain(enabled: true, how: .mainOnly) } else { request(enabled: false) } // switching on never conflicts
-            })).toggleStyle(.switch)
+            Toggle("Управлять зарядкой", isOn: Binding(get: { battery.file.charge.enabled }, set: { battery.changeMain(enabled: $0, how: .mainOnly) }))
+                .toggleStyle(.switch)
             if let p = battery.activePeriod {
-                Label("Сейчас по расписанию действует «\(p.name)» — лимит \(p.limit)%. Ниже — основной лимит, он вернётся после периода.", systemImage: "calendar.badge.clock")
+                Label("Лимит задан расписанием «\(p.name)»" + (p.occurrenceEnd(after: Date()).map { " до " + $0.formatted(date: .omitted, time: .shortened) } ?? "") + ". Основной лимит — \(battery.file.charge.limit)%: он действует в часы без расписания.", systemImage: "calendar.badge.clock")
                     .font(.callout).foregroundStyle(.indigo).fixedSize(horizontal: false, vertical: true)
             }
             HStack {
-                Text("\(draft ?? battery.file.charge.limit)%").font(.system(size: 34, weight: .bold, design: .rounded)).monospacedDigit().foregroundStyle(Palette.battery).frame(width: 96, alignment: .leading)
-                Slider(value: Binding(get: { Double(draft ?? battery.file.charge.limit) }, set: { value in
+                Text("\(draft ?? shown)%").font(.system(size: 34, weight: .bold, design: .rounded)).monospacedDigit().foregroundStyle(Palette.battery).frame(width: 96, alignment: .leading)
+                Slider(value: Binding(get: { Double(draft ?? shown) }, set: { value in
                     if battery.activePeriod == nil { battery.file.charge.limit = Int(value) } else { draft = Int(value) }
                 }), in: 20...100, step: 1) { editing in
                     if !editing, let draft { request(limit: draft) }
                 }
                 .tint(.mint)
-                Stepper("", onIncrement: { request(limit: min(100, battery.file.charge.limit + 1)) },
-                        onDecrement: { request(limit: max(20, battery.file.charge.limit - 1)) }).labelsHidden().help("Точнее на 1%")
+                Stepper("", onIncrement: { request(limit: min(100, shown + 1)) },
+                        onDecrement: { request(limit: max(20, shown - 1)) }).labelsHidden().help("Точнее на 1%")
             }
             Text("Лимит хранится в контроллере SMC, поэтому действует, даже когда Mac спит, выключен или Panda закрыта.")
                 .font(.caption).foregroundStyle(.secondary)
@@ -200,7 +203,7 @@ struct ChargingSettingsView: View {
             .buttonStyle(.bordered)
             .disabled(battery.currentLimit == nil)
             if battery.currentLimit == nil {
-                Text("Включите «Управлять зарядкой», чтобы использовать лимит и режимы. Сейчас Mac заряжается до 100%, как обычно.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text("Включите «Управлять зарядкой», чтобы использовать лимит, режимы и планировщик «По расписанию». Сейчас Mac заряжается до 100%, как обычно.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
           }
           Card(title: "Бережная зарядка", icon: "sparkles", tint: Palette.fans) {
@@ -364,8 +367,9 @@ struct ScheduleView: View {
     @ViewBuilder private var periods: some View {
         Text("В указанные часы Panda держит свой лимит, а в остальное время — основной из раздела «Лимит заряда». Если периоды пересекаются, действует тот, что выше в списке.")
             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        let overlaps = LimitPeriod.overlaps(battery.file.periods)
         ForEach($battery.file.periods) { $period in
-            PeriodRow(period: $period, color: color(of: period), isFirst: battery.file.periods.first?.id == period.id,
+            PeriodRow(period: $period, color: color(of: period), overlaps: overlaps[period.id] ?? [], isFirst: battery.file.periods.first?.id == period.id,
                       moveUp: { if let i = battery.file.periods.firstIndex(where: { $0.id == period.id }), i > 0 { battery.file.periods.swapAt(i, i - 1) } },
                       delete: { battery.file.periods.removeAll { $0.id == period.id } })
         }
@@ -451,6 +455,7 @@ struct WeekdayPicker: View {
 private struct PeriodRow: View {
     @Binding var period: LimitPeriod
     let color: Color
+    let overlaps: [String]
     let isFirst: Bool
     let moveUp: () -> Void
     let delete: () -> Void
@@ -481,6 +486,11 @@ private struct PeriodRow: View {
                 DatePicker("", selection: TimeBinding.date($period.end), displayedComponents: .hourAndMinute).labelsHidden().fixedSize()
                 WeekdayPicker(days: $period.weekdays)
                 Text(hint).font(.caption).foregroundStyle(period.weekdays.isEmpty ? .orange : .secondary).lineLimit(1)
+            }
+            if !overlaps.isEmpty {
+                Label("Пересекается с " + overlaps.map { "«\($0)»" }.joined(separator: ", ") + " — в общие часы действует период, который выше в списке",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(10)
@@ -595,10 +605,11 @@ private struct DayColumn: View {
                         }
                         i = j + 1
                     }
-                }
-                if isToday {
-                    let now = Date().timeIntervalSince(day) / 86_400
-                    Capsule().fill(Color.primary).frame(width: g.size.width + 6, height: 2).offset(x: -3, y: now * g.size.height - 1)
+                    if isToday { // "now": a line across the column with a dot at its start, kept inside the column
+                        let y = min(max(Date().timeIntervalSince(day) / 86_400 * size.height, 1), size.height - 1)
+                        ctx.fill(Path(roundedRect: CGRect(x: 0, y: y - 1, width: size.width, height: 2), cornerRadius: 1), with: .color(.primary))
+                        ctx.fill(Path(ellipseIn: CGRect(x: 1, y: y - 3.5, width: 7, height: 7)), with: .color(.primary))
+                    }
                 }
                 ForEach(dayTasks) { task in
                     Circle().fill(.white).overlay(Circle().strokeBorder(.purple, lineWidth: 2)).frame(width: 10, height: 10)
@@ -663,7 +674,7 @@ struct AppearanceView: View {
 /// (window and menu bar alike): change the period, skip it until it ends, or touch only the main limit.
 @MainActor enum LimitPrompt {
     static func change(_ battery: BatteryController, limit: Int? = nil, enabled: Bool? = nil) {
-        guard let question = battery.limitQuestion(limit: enabled == false ? nil : limit) else {
+        guard enabled != false, let limit, let question = battery.limitQuestion(limit: limit) else {
             return battery.changeMain(limit: limit, enabled: enabled, how: .mainOnly)
         }
         let alert = NSAlert()

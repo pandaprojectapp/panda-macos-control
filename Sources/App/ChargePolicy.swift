@@ -73,14 +73,30 @@ struct LimitPeriod: Codable, Identifiable, Hashable {
     var weekdays: Set<Int> = Set(1...7) // Calendar weekday of the day the window starts; 1 = воскресенье
 
     func contains(_ date: Date, calendar: Calendar = .current) -> Bool {
-        guard enabled, !weekdays.isEmpty else { return false }
         let c = calendar.dateComponents([.hour, .minute, .weekday], from: date)
-        let minute = (c.hour ?? 0) * 60 + (c.minute ?? 0), day = c.weekday ?? 1
+        return contains(day: c.weekday ?? 1, minute: (c.hour ?? 0) * 60 + (c.minute ?? 0))
+    }
+
+    func contains(day: Int, minute: Int) -> Bool {
+        guard enabled, !weekdays.isEmpty else { return false }
         if start == end { return weekdays.contains(day) }
         if start < end { return weekdays.contains(day) && minute >= start && minute < end }
         // Overnight window: the part after midnight belongs to the previous day.
         if minute >= start { return weekdays.contains(day) }
         return minute < end && weekdays.contains(day == 1 ? 7 : day - 1)
+    }
+
+    /// For each enabled period, the names of the periods it shares time with (checked in 15-minute steps over a week).
+    static func overlaps(_ periods: [LimitPeriod]) -> [UUID: [String]] {
+        var result: [UUID: [String]] = [:]
+        for day in 1...7 {
+            for minute in stride(from: 0, to: 1440, by: 15) {
+                let hit = periods.filter { $0.contains(day: day, minute: minute) }
+                guard hit.count > 1 else { continue }
+                for p in hit { for other in hit where other.id != p.id && !(result[p.id] ?? []).contains(other.name) { result[p.id, default: []].append(other.name) } }
+            }
+        }
+        return result
     }
 
     /// When the occurrence running at `date` ends (the next time the clock reaches `end`).

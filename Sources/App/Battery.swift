@@ -115,7 +115,7 @@ enum Helper {
     /// Charge settings after the schedule: an active window enables management with its own limit.
     var effectiveCharge: ChargeSettings {
         var s = file.charge
-        if let activePeriod { s.limit = activePeriod.limit; s.enabled = true }
+        if s.enabled, let activePeriod { s.limit = activePeriod.limit }
         return s
     }
     /// The limit in force now, nil when charge management is off.
@@ -190,12 +190,13 @@ enum Helper {
             if samples.count > 2880 { samples.removeFirst(samples.count - 2880) }
         }
         if let skip = file.periodSkip, skip.until <= Date() { file.periodSkip = nil }
-        let period = LimitPeriod.active(file.periods.filter { $0.id != file.periodSkip?.id }, at: Date())
-        if period != activePeriod {
+        // The scheduler is part of charge management: with management off, periods do nothing.
+        let period = file.charge.enabled ? LimitPeriod.active(file.periods.filter { $0.id != file.periodSkip?.id }, at: Date()) : nil
+        if period?.id != activePeriod?.id { // log real switches only, not edits of the running period
             if let period { log("Период «\(period.name)»", "лимит \(period.limit)%") }
-            else if let activePeriod { log("Период «\(activePeriod.name)» закончился", file.charge.enabled ? "лимит \(file.charge.limit)%" : "без лимита") }
-            activePeriod = period
+            else if let activePeriod { log("Период «\(activePeriod.name)» закончился", file.charge.enabled ? "лимит \(file.charge.limit)%" : "управление выключено") }
         }
+        if period != activePeriod { activePeriod = period }
         advanceModes(b)
         runSchedule()
         let d = ChargePolicy.decide(effectiveCharge, mode: file.mode, step: file.calibration, pauseLevel: file.pauseLevel,
@@ -368,14 +369,10 @@ enum Helper {
     }
 
     /// The question shown when the main limit changes during a period: title and the three answers.
-    func limitQuestion(limit: Int?) -> (title: String, choices: [(String, LimitChoice)])? {
+    func limitQuestion(limit n: Int) -> (title: String, choices: [(String, LimitChoice)])? {
         guard let p = activePeriod else { return nil }
         let end = p.occurrenceEnd(after: Date())?.formatted(date: .omitted, time: .shortened) ?? "конца периода"
         let title = "Сейчас действует расписание «\(p.name)» — \(p.limit)% (до \(end))"
-        guard let n = limit else {
-            return (title, [("Выключить лимит сейчас, «\(p.name)» пропустить до \(end)", .skipPeriod),
-                            ("Выключить только основной лимит, «\(p.name)» продолжит работу", .mainOnly)])
-        }
         return (title, [("Изменить «\(p.name)» на \(n)%", .editPeriod),
                         ("Включить \(n)% сейчас, «\(p.name)» пропустить до \(end)", .skipPeriod),
                         ("Только основной лимит \(n)% — он заработает в \(end)", .mainOnly)])
@@ -403,7 +400,7 @@ enum Helper {
     private func runSchedule() {
         let now = Date(), since = UserDefaults.standard.object(forKey: Self.scheduleKey) as? Date ?? now
         UserDefaults.standard.set(now, forKey: Self.scheduleKey)
-        guard now > since else { return }
+        guard now > since, file.charge.enabled else { return } // the cursor still moves, so nothing fires late on re-enable
         let calendar = Calendar.current
         for task in file.tasks where task.enabled {
             var cursor = since

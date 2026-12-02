@@ -52,6 +52,10 @@ import Foundation
         precondition(night.occurrenceEnd(after: at(0, 23, 30), calendar: cal) == at(1, 9)) // skip lasts until the morning
         precondition(night.occurrenceEnd(after: at(1, 3), calendar: cal) == at(1, 9))
         precondition(work.occurrenceEnd(after: at(0, 12), calendar: cal) == at(0, 18))
+        precondition(LimitPeriod.overlaps([night, work]).isEmpty) // 23–9 and 9–18 only touch
+        let lunch = LimitPeriod(name: "Обед", limit: 70, start: 12 * 60, end: 14 * 60, weekdays: [2])
+        let o = LimitPeriod.overlaps([night, work, lunch])
+        precondition(o[lunch.id] == ["День"] && o[work.id] == ["Обед"] && o[night.id] == nil)
         s.heatProtection = true; s.maxTemperature = 35
         precondition(d(40, temp: 36) == .init(limit: 40, discharge: false, paused: true, heatPaused: true))
         precondition(d(40, temp: 34, heat: true).heatPaused)    // 2 °C hysteresis
