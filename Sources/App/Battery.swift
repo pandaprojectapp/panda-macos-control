@@ -89,7 +89,7 @@ struct BatteryFile: Codable, Equatable {
 struct BatterySample: Identifiable { var id: Date { date }; let date: Date; let level: Int; let temperature: Double?; let watts: Double? }
 
 enum Helper {
-    static let version = "OK PandaFanControlHelper/5"
+    static let version = "OK PandaFanControlHelper/6"
     static func request(_ command: String) -> String? { AppState.helperRequest(command) }
     /// The helper refuses other models (see Sources/Helper/main.c): SMC writes are verified only on this one.
     static let supported: Bool = {
@@ -107,6 +107,10 @@ enum Helper {
     @Published private(set) var smcLimit: Int?
     @Published private(set) var decision: ChargeDecision?
     @Published private(set) var helperReady = false
+    /// Set after the first answer (or silence) from the helper, so nothing is locked or nagged about at launch.
+    @Published private(set) var helperChecked = false
+    /// Fan, charge, sleep and low-power control need the helper: locked when it is missing, outdated or unsupported here.
+    var helperMissing: Bool { !Helper.supported || (helperChecked && !helperReady) }
     @Published private(set) var message: String?
     @Published private(set) var samples: [BatterySample] = []
     @Published private(set) var lowPowerBattery: Bool?
@@ -265,7 +269,9 @@ enum Helper {
             DispatchQueue.main.async {
                 self.busy = false
                 self.helperReady = ready
-                self.message = !Helper.supported ? Helper.unsupportedText : ready ? (problems.isEmpty ? nil : "Помощник: " + problems.joined(separator: ", ") + ".") : "Системный помощник не установлен или устарел — установите его в разделе «Батарея и питание → Лимит заряда»."
+                self.helperChecked = true
+                // A missing helper is shown by the banner under the window header, not as an error here.
+                self.message = ready && !problems.isEmpty ? "Помощник: " + problems.joined(separator: ", ") + "." : nil
             }
         }
     }

@@ -68,9 +68,8 @@ enum Telemetry {
 }
 
 enum FanTargets {
-    /// Per-fan targets for a profile. Below the profile's "От" fans follow macOS's learned curve (`native`),
-    /// above it the profile's curve takes over from that speed (see `FanCurve`).
-    static func rpm(for preset: Preset, temperature: Double, fans: [Fan], native: NativeCurve = NativeCurve()) -> [Int: Int]? {
+    /// Per-fan targets while the profile drives the fans; `starts` are the fans' speeds when it took over from macOS.
+    static func rpm(for preset: Preset, temperature: Double, fans: [Fan], starts: [Int: Int] = [:]) -> [Int: Int]? {
         guard preset.valid, temperature.isFinite, !fans.isEmpty else { return nil }
         var targets: [Int: Int] = [:]
         for fan in fans {
@@ -79,9 +78,7 @@ enum FanTargets {
             let lower = preset.mode == .autoRange ? minimum : min(maximum, max(minimum, preset.minimumRPM))
             let upper = preset.mode == .autoRange ? maximum : min(maximum, max(minimum, preset.maximumRPM))
             targets[fan.id] = FanCurve.rpm(temperature: temperature, from: preset.minimumTemperature, to: preset.maximumTemperature,
-                                           fanMin: minimum, fanMax: maximum, lower: lower, upper: upper) { t in
-                preset.sensorID.flatMap { native.rpm(sensor: $0, fan: fan.id, temperature: t) }
-            }
+                                           fanMin: minimum, fanMax: maximum, lower: lower, upper: upper, start: starts[fan.id])
         }
         return targets
     }

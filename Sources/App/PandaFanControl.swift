@@ -23,17 +23,16 @@ final class AppState: ObservableObject {
               let sensorID = preset.sensorID ?? selectedSensorID,
               let temperature = snapshot.sensors.first(where: { $0.id == sensorID })?.temperature else { return nil }
         preset.sensorID = sensorID
-        return FanTargets.rpm(for: preset, temperature: temperature, fans: snapshot.fans, native: nativeCurve)
+        return FanTargets.rpm(for: preset, temperature: temperature, fans: snapshot.fans, starts: handoverSpeeds)
     }
     private let store = PresetStore.local
-    /// macOS's own fan curve, learned while no profile is active; below a profile's "От" fans follow it.
-    private(set) var nativeCurve: NativeCurve
-    private let nativeStore = NativeCurveStore.local
-    private var unsavedSamples = 0
+    /// While a profile is on: true when the temperature is below its "От" and macOS drives the fans itself.
+    @Published private(set) var handedToMacOS = false
+    /// The fans' speeds when the profile took over from macOS; the profile's curve starts there.
+    private var handoverSpeeds: [Int: Int] = [:]
     private var timer: Timer?
 
     init() {
-        nativeCurve = nativeStore.load()
         do {
             presets = try store.load()
             selectedPreset = presets.first?.id
@@ -88,28 +87,61 @@ final class AppState: ObservableObject {
 
     private func targets(for profile: Preset) -> [Int: Int]? {
         guard let key = profile.sensorID, let temp = snapshot.sensors.first(where: { $0.id == key })?.temperature else { return nil }
-        return FanTargets.rpm(for: profile, temperature: temp, fans: snapshot.fans, native: nativeCurve)
+        return FanTargets.rpm(for: profile, temperature: temp, fans: snapshot.fans, starts: handoverSpeeds)
     }
 
-    func saveNativeCurve() { nativeStore.save(nativeCurve) }
+    private func temperature(for profile: Preset) -> Double? {
+        profile.sensorID.flatMap { key in snapshot.sensors.first { $0.id == key }?.temperature }
+    }
 
-    /// Record what macOS does with the fans right now (both fans automatic, no profile, no recovery running).
-    private func learnNativeCurve() {
-        guard activeProfile == nil, !applying, !restoring, automaticConfirmed else { return }
-        for sensor in snapshot.sensors {
-            for fan in snapshot.fans { if let rpm = fan.target ?? fan.rpm { nativeCurve.learn(sensor: sensor.id, temperature: sensor.temperature, fan: fan.id, rpm: rpm) } }
+    /// Remember what macOS is doing right now, so the profile continues from there.
+    private func recordHandover() {
+        handoverSpeeds = Dictionary(uniqueKeysWithValues: snapshot.fans.compactMap { fan in fan.rpm.map { (fan.id, $0) } })
+    }
+
+    /// Below "От": give the fans back to macOS while the profile stays on and takes over again when it gets hot.
+    private func handToMacOS(_ profile: Preset) {
+        guard !applying, !renewing, !restoring else { return }
+        renewing = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let ok = Self.helperRequest("PING") == Helper.version && Self.helperRequest("RESTORE") == "OK restored"
+            DispatchQueue.main.async {
+                self.renewing = false
+                guard self.activeProfile != nil else { return } // the user switched the profile off meanwhile
+                self.refresh()
+                if ok && self.automaticConfirmed {
+                    self.handedToMacOS = true
+                    self.error = nil
+                    self.recoveryMessage = self.handoverMessage(profile)
+                } else {
+                    self.error = "Не удалось передать вентиляторы macOS ниже «От» — профиль продолжает управлять ими."
+                }
+            }
         }
-        unsavedSamples += 1
-        if unsavedSamples >= 100 { unsavedSamples = 0; nativeStore.save(nativeCurve) } // a few minutes of samples per write
     }
+
+    private func handoverMessage(_ profile: Preset) -> String {
+        "Активен профиль: \(profile.name). Ниже \(Int(profile.minimumTemperature)) °C вентиляторами управляет macOS."
+    }
+
 
     func applyProfile() {
         guard !applying, !restoring, var profile = presets.first(where: { $0.id == selectedPreset }) else { return }
         profile.sensorID = profile.sensorID ?? selectedSensorID
+        recordHandover()
+        // Already below "От": the profile is on, but macOS keeps the fans until it gets hotter.
+        if let t = temperature(for: profile), FanCurve.owner(temperature: t, from: profile.minimumTemperature, hysteresis: profile.hysteresis, current: .macOS) == .macOS, automaticConfirmed {
+            activeProfile = profile
+            handedToMacOS = true
+            error = nil
+            recoveryMessage = handoverMessage(profile)
+            return
+        }
         sendProfile(profile, renewal: false)
     }
 
-    private func sendProfile(_ profile: Preset, renewal: Bool) {
+    /// `takeover`: a background APPLY that takes the fans back from macOS above "От" without the UI's busy state.
+    private func sendProfile(_ profile: Preset, renewal: Bool, takeover: Bool = false) {
         guard !applying, !renewing, !restoring else { return }
         guard let targets = targets(for: profile), let left = targets[0], let right = targets[1], targets.count == 2 else {
             activeProfile = nil
@@ -117,7 +149,7 @@ final class AppState: ObservableObject {
             return
         }
         if renewal { renewing = true } else { applying = true }
-        let command = "\(renewal ? "UPDATE" : "APPLY") \(left) \(right)"
+        let command = "\(renewal && !takeover ? "UPDATE" : "APPLY") \(left) \(right)"
         let profile = profile
         DispatchQueue.global(qos: .userInitiated).async {
             let version = Self.helperRequest("PING")
@@ -130,13 +162,16 @@ final class AppState: ObservableObject {
                 if renewal && self.activeProfile == nil { return }
                 self.refresh()
                 if result == "OK profile", self.snapshot.fans.map(\.id) == [0, 1], self.snapshot.fans.allSatisfy({ $0.mode == 1 }) {
+                    if takeover { self.handedToMacOS = false; self.recoveryMessage = "Активен профиль: \(profile.name)" }
                     if !renewal {
+                        self.handedToMacOS = false
                         self.activeProfile = profile
                         self.error = nil
                         self.recoveryMessage = "Активен профиль: \(profile.name)"
                     }
                 } else {
                     self.activeProfile = nil
+                    self.handedToMacOS = false
                     self.recoveryMessage = nil
                     let reason: String
                     if !compatible {
@@ -184,18 +219,26 @@ final class AppState: ObservableObject {
             guard idleTicks % 3 == 0 else { return }
         }
         refresh()
-        learnNativeCurve()
         guard let active = activeProfile else { return }
         // Renew with the preset's current values so edits to an active profile take effect.
         var current = presets.first { $0.id == active.id && $0.valid } ?? active
         current.sensorID = current.sensorID ?? active.sensorID ?? selectedSensorID
         if current != active { activeProfile = current } // avoid a full window redraw every tick
-        sendProfile(current, renewal: true)
+        guard let t = temperature(for: current) else { return sendProfile(current, renewal: true) } // no data: the error path handles it
+        let owner = FanCurve.owner(temperature: t, from: current.minimumTemperature, hysteresis: current.hysteresis,
+                                   current: handedToMacOS ? .macOS : .profile)
+        switch (owner, handedToMacOS) {
+        case (.macOS, true): break // macOS drives the fans; nothing to renew
+        case (.macOS, false): handToMacOS(current)
+        case (.profile, true): recordHandover(); sendProfile(current, renewal: true, takeover: true)
+        case (.profile, false): sendProfile(current, renewal: true)
+        }
     }
 
     func restoreAutomatic() {
         guard !applying else { return }
         activeProfile = nil
+        handedToMacOS = false
         guard !restoring else { return }
         restoring = true
         recoveryMessage = nil
@@ -337,8 +380,6 @@ enum DashboardPanel: String, CaseIterable {
             && event?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem)
     }
 
-    func applicationWillTerminate(_ notification: Notification) { state.saveNativeCurve() }
-
     func applicationDidFinishLaunching(_ notification: Notification) {
         let item = NSStatusBar.system.statusItem(withLength: 59)
         statusItem = item
@@ -393,6 +434,13 @@ enum DashboardPanel: String, CaseIterable {
             showWindow(); return
         }
         let menu = NSMenu()
+        menu.autoenablesItems = false
+        if battery.helperMissing {
+            let item = menu.addItem(withTitle: Helper.supported ? "Нужен системный помощник — открыть Panda…" : "На этом Mac доступен только мониторинг", action: #selector(openWindowFromMenu), keyEquivalent: "")
+            item.target = self
+            item.image = NSImage(systemSymbolName: "exclamationmark.shield.fill", accessibilityDescription: nil)?.withSymbolConfiguration(.init(paletteColors: [.systemOrange]))
+            menu.addItem(.separator())
+        }
         let profiles = NSMenuItem(title: "Профиль", action: nil, keyEquivalent: "")
         let choices = NSMenu()
         profiles.submenu = choices
@@ -420,12 +468,16 @@ enum DashboardPanel: String, CaseIterable {
             item.target = self; item.tag = value; item.state = value == battery.file.charge.limit ? .on : .off
         }
         limits.submenu = limitMenu
+        limits.isEnabled = !battery.helperMissing
         menu.addItem(limits)
         for (title, mode) in [("Полная зарядка", ChargeMode.fullCharge), ("Приостановить зарядку", .pause), ("Разрядить до лимита", .discharge), ("Обычный режим", .normal)] {
             let item = menu.addItem(withTitle: title, action: #selector(setChargeMode(_:)), keyEquivalent: "")
             item.target = self; item.representedObject = mode.rawValue; item.state = battery.file.mode == mode ? .on : .off
+            item.isEnabled = !battery.helperMissing
         }
-        menu.addItem(withTitle: battery.file.sleepBlocked ? "Разрешить сон" : "Запретить сон", action: #selector(toggleSleep), keyEquivalent: "").target = self
+        let sleep = menu.addItem(withTitle: battery.file.sleepBlocked ? "Разрешить сон" : "Запретить сон", action: #selector(toggleSleep), keyEquivalent: "")
+        sleep.target = self
+        sleep.isEnabled = !battery.helperMissing
         menu.addItem(.separator())
         menu.addItem(withTitle: "Перезапустить", action: #selector(restart), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Выйти", action: #selector(quit), keyEquivalent: "").target = self
@@ -434,6 +486,8 @@ enum DashboardPanel: String, CaseIterable {
         sender.performClick(nil)
         statusItem?.menu = nil
     }
+
+    @objc private func openWindowFromMenu() { showWindow() }
 
     @objc private func selectProfile(_ sender: NSMenuItem) {
         guard let value = sender.representedObject as? String, let id = UUID(uuidString: value) else { return }

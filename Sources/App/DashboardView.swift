@@ -12,6 +12,7 @@ struct DashboardView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
+            if battery.helperMissing { HelperBanner(battery: battery).padding([.horizontal, .top], 14) }
             Group {
                 if state.selectedPanel == .overview {
                     HStack(alignment: .top, spacing: 14) { profilesPanel; VStack(spacing: 14) { fansPanel; sensorsPanel } }.padding(14)
@@ -50,6 +51,7 @@ struct DashboardView: View {
             PillTabs(items: DashboardPanel.allCases.map { ($0, $0.rawValue, $0.icon) },
                      selection: $state.selectedPanel)
             Spacer()
+            HelperPill(battery: battery)
             if let sensor = selectedSensor {
                 Label(String(format: "%.1f °C", sensor.temperature), systemImage: "thermometer.medium")
                     .monospacedDigit().font(.callout.weight(.semibold))
@@ -89,7 +91,10 @@ struct DashboardView: View {
                         if state.automaticConfirmed && state.activeProfile == nil {
                             Button { state.applyProfile() } label: { Label("Применить профиль", systemImage: "play.fill") }
                                 .buttonStyle(.borderedProminent).tint(.blue)
-                                .disabled(state.applying || state.restoring || state.fanTargets == nil)
+                                .disabled(state.applying || state.restoring || state.fanTargets == nil || battery.helperMissing)
+                            if battery.helperMissing {
+                                Text("Профили включаются через системного помощника — установите его (кнопка вверху окна).").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                            }
                         } else {
                             Button { state.restoreAutomatic() } label: { Label("Вернуть управление macOS", systemImage: "arrow.uturn.backward") }
                                 .buttonStyle(.borderedProminent).tint(.orange)
@@ -223,57 +228,41 @@ struct DashboardView: View {
     private func fanName(_ id: Int) -> String { id == 0 ? "Левый вентилятор" : id == 1 ? "Правый вентилятор" : "Вентилятор \(id + 1)" }
 }
 
-/// The left fan's speed against temperature: macOS's learned curve (grey) and what the profile does (colour).
-/// Below "От" the two lines coincide — the profile only changes the part above it.
+/// What the profile does with the left fan: below "От" macOS drives it (grey zone), from "От" the profile ramps
+/// from macOS's speed at that moment (here: the minimum, the usual case) up to its ceiling at "До".
 private struct CurvePreview: View {
     @ObservedObject var state: AppState
     let preset: Preset
 
-    private struct Point: Identifiable { let id: Int; let temperature: Double; let rpm: Int; let series: String }
-
-    private var sensor: String { preset.sensorID ?? state.selectedSensorID ?? "" }
+    private struct Point: Identifiable { let id: Int; let temperature: Double; let rpm: Int }
 
     private var points: [Point] {
-        var profile = preset
-        profile.sensorID = sensor
-        let native = state.nativeCurve
-        var out: [Point] = []
-        for t in stride(from: 30.0, through: 100.0, by: 2.0) {
-            if let n = native.rpm(sensor: sensor, fan: 0, temperature: t) { out.append(Point(id: out.count, temperature: t, rpm: n, series: "macOS")) }
-            if let r = FanTargets.rpm(for: profile, temperature: t, fans: state.snapshot.fans, native: native)?[0] {
-                out.append(Point(id: out.count, temperature: t, rpm: r, series: "Профиль"))
-            }
+        let from = preset.minimumTemperature
+        return stride(from: from, through: 100, by: 1).enumerated().compactMap { i, t in
+            FanTargets.rpm(for: preset, temperature: t, fans: state.snapshot.fans)?[0].map { Point(id: i, temperature: t, rpm: $0) }
         }
-        return out
-    }
-
-    private var caption: String {
-        guard let c = state.nativeCurve.coverage(sensor: sensor) else {
-            return "Panda ещё не видела, как macOS крутит вентиляторы: пока профиль выключен, она запоминает обороты. До этого ниже «От» — минимальные обороты."
-        }
-        return "Ниже «От» вентиляторы крутятся как в macOS. Родная кривая изучена для \(c.lowerBound)–\(c.upperBound) °C и уточняется, пока профиль выключен."
     }
 
     var body: some View {
+        let from = preset.minimumTemperature
+        let band = max(0, preset.hysteresis)
+        let top = Double(state.snapshot.fans.first?.maximum ?? 6000)
         VStack(alignment: .leading, spacing: 4) {
-            Chart(points) { p in
-                LineMark(x: .value("°C", p.temperature), y: .value("RPM", p.rpm), series: .value("Кривая", p.series))
-                    .foregroundStyle(by: .value("Кривая", p.series))
-                    .lineStyle(StrokeStyle(lineWidth: p.series == "macOS" ? 1.5 : 2.5, dash: p.series == "macOS" ? [4, 3] : []))
-            }
-            .chartForegroundStyleScale(["macOS": Color.gray, "Профиль": Color.purple])
-            .chartXScale(domain: 30...100)
-            .chartLegend(position: .bottom, spacing: 4)
-            .chartOverlay { proxy in
-                GeometryReader { g in
-                    if let x = proxy.position(forX: preset.minimumTemperature) {
-                        Rectangle().fill(Color.secondary.opacity(0.4)).frame(width: 1, height: proxy.plotAreaSize.height)
-                            .offset(x: x + g[proxy.plotAreaFrame].origin.x)
-                    }
+            Chart {
+                RectangleMark(xStart: .value("°C", 30), xEnd: .value("°C", max(30, from - band)), yStart: .value("RPM", 0), yEnd: .value("RPM", top))
+                    .foregroundStyle(Color.gray.opacity(0.18))
+                    .annotation(position: .overlay) { Text("macOS").font(.caption2.bold()).foregroundStyle(.secondary) }
+                RectangleMark(xStart: .value("°C", max(30, from - band)), xEnd: .value("°C", from), yStart: .value("RPM", 0), yEnd: .value("RPM", top))
+                    .foregroundStyle(Color.gray.opacity(0.08))
+                ForEach(points) { p in
+                    LineMark(x: .value("°C", p.temperature), y: .value("RPM", p.rpm)).foregroundStyle(Color.purple).lineStyle(StrokeStyle(lineWidth: 2.5))
                 }
             }
-            .frame(height: 120)
-            Text(caption).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            .chartXScale(domain: 30...100)
+            .chartYScale(domain: 0...top)
+            .frame(height: 110)
+            Text("Ниже \(Int(from)) °C вентиляторами управляет сама macOS. С \(Int(from)) °C профиль подхватывает их с текущих оборотов и плавно доводит до максимума к \(Int(preset.maximumTemperature)) °C. Обратно macOS получает их ниже \(Int(from - band)) °C — так вентиляторы не переключаются туда-сюда.")
+                .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 }

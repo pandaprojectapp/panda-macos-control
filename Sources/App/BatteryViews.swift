@@ -52,10 +52,10 @@ struct BatteryView: View {
                     }
                     switch section {
                     case .dashboard: BatteryDashboard(battery: battery)
-                    case .charging: ChargingSettingsView(battery: battery)
+                    case .charging: ChargingSettingsView(battery: battery).disabled(battery.helperMissing)
                     case .sleep: SleepSettingsView(battery: battery)
                     case .power: PowerSettingsView(battery: battery)
-                    case .schedule: ScheduleView(battery: battery)
+                    case .schedule: ScheduleView(battery: battery).disabled(battery.helperMissing)
                     case .commands: CommandsView()
                     case .appearance: AppearanceView(battery: battery)
                     }
@@ -159,8 +159,6 @@ struct BatteryDashboard: View {
 
 struct ChargingSettingsView: View {
     @ObservedObject var battery: BatteryController
-    @State private var installing = false
-    @State private var installError: String?
     /// A slider value being dragged during a schedule period; the question comes when the drag ends.
     @State private var draft: Int?
     /// The limit in force now: the schedule's while a period runs, otherwise the main one.
@@ -194,6 +192,10 @@ struct ChargingSettingsView: View {
             }
             Text("Лимит хранится в контроллере SMC, поэтому действует, даже когда Mac спит, выключен или Panda закрыта.")
                 .font(.caption).foregroundStyle(.secondary)
+            HStack(spacing: 4) {
+                Text("Совет: выключите «Оптимизированную зарядку», иначе macOS будет вмешиваться в лимит.").font(.caption).foregroundStyle(.secondary)
+                Link("Открыть настройки аккумулятора", destination: URL(string: "x-apple.systempreferences:com.apple.Battery-Settings.extension")!).font(.caption)
+            }
             HStack {
                 Button("Полная зарядка") { battery.setMode(.fullCharge) }.disabled(battery.file.mode == .fullCharge)
                 Button("Приостановить зарядку") { battery.setMode(.pause) }.disabled(battery.file.mode == .pause)
@@ -228,21 +230,6 @@ struct ChargingSettingsView: View {
             if battery.file.calibration == nil { Button("Начать калибровку сейчас") { battery.startCalibration() } }
             else { Button("Остановить калибровку") { battery.stopCalibration() } }
           }
-          Card(title: "Системный помощник", icon: battery.helperReady ? "checkmark.shield.fill" : "exclamationmark.shield.fill", tint: Palette.heat) {
-            Text(battery.helperReady ? "Установлен и отвечает." : "Нужен для записи лимита, разрядки, запрета сна и энергосбережения.").foregroundStyle(.secondary)
-            if Helper.supported {
-                Button(battery.helperReady ? "Переустановить помощника" : "Установить помощника") {
-                    installing = true
-                    battery.installHelper { installing = false; installError = $0 }
-                }.disabled(installing)
-            } else {
-                Text(Helper.unsupportedText).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-            }
-            if let installError { Text(installError).foregroundStyle(.red).font(.caption) }
-            Text("Совет: выключите «Оптимизированную зарядку» в Системных настройках → Аккумулятор → ⓘ, иначе macOS будет вмешиваться в лимит.")
-                .font(.caption).foregroundStyle(.secondary)
-            Link("Открыть настройки аккумулятора", destination: URL(string: "x-apple.systempreferences:com.apple.Battery-Settings.extension")!)
-          }
         }
     }
 }
@@ -254,6 +241,7 @@ struct SleepSettingsView: View {
             Text("На Intel Mac лимит заряда хранится в SMC и действует во сне и после выключения — отдельно настраивать сон для этого не нужно.")
                 .font(.callout).foregroundStyle(.secondary)
             Toggle("Запретить сон (в том числе при закрытой крышке)", isOn: Binding(get: { battery.file.sleepBlocked }, set: { battery.setSleepBlocked($0) }))
+                .disabled(battery.helperMissing)
             HStack {
                 Text("Снова включить сон при заряде")
                 Slider(value: Binding(get: { Double(battery.file.sleepResumeLevel) }, set: { battery.file.sleepResumeLevel = Int($0) }), in: 5...95, step: 1)
@@ -275,7 +263,7 @@ struct PowerSettingsView: View {
         Card(title: "Энергосбережение", icon: "bolt.fill", tint: Palette.heat) {
             Picker("Режим энергосбережения", selection: Binding(get: { battery.lowPowerMode ?? .never }, set: { battery.setLowPower($0) })) {
                 ForEach(LowPowerMode.allCases, id: \.self) { Text($0.title).tag($0) }
-            }.frame(maxWidth: 380)
+            }.frame(maxWidth: 380).disabled(battery.helperMissing)
             Divider()
             Text("Приложения с высоким потреблением энергии").font(.headline)
             Picker("Порог", selection: $battery.file.highEnergyThreshold) {
@@ -693,5 +681,81 @@ struct AppearanceView: View {
         let index = alert.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
         guard question.choices.indices.contains(index) else { return }
         battery.changeMain(limit: limit, enabled: enabled, how: question.choices[index].1)
+    }
+}
+
+/// Everything about the system helper in one place: what it is for, its state, install or reinstall.
+struct HelperPanel: View {
+    @ObservedObject var battery: BatteryController
+    @State private var installing = false
+    @State private var installError: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(battery.helperReady ? "Системный помощник установлен" : "Системный помощник не установлен",
+                  systemImage: battery.helperReady ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
+                .font(.headline).foregroundStyle(battery.helperReady ? Color.green : Color.orange)
+            Text("Небольшая системная служба, которая выполняет то, на что у обычных приложений нет прав: управляет вентиляторами, записывает лимит заряда, запрещает сон и включает энергосбережение. Мониторинг — температуры, обороты, заряд, процессы — работает и без неё.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if Helper.supported {
+                HStack {
+                    Button(battery.helperReady ? "Переустановить помощника" : "Установить помощника") {
+                        installing = true
+                        battery.installHelper { installing = false; installError = $0 }
+                    }
+                    .buttonStyle(.borderedProminent).tint(battery.helperReady ? .gray : .blue)
+                    .disabled(installing)
+                    if installing { ProgressView().controlSize(.small) }
+                }
+                Text("macOS попросит пароль администратора. Помощник ставится в /Library/PrivilegedHelperTools и удаляется командами из README.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text(Helper.unsupportedText).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
+            if let installError { Text(installError).foregroundStyle(.red).font(.caption).fixedSize(horizontal: false, vertical: true) }
+        }
+    }
+}
+
+/// A soft banner under the window header while the helper is missing: what is locked and how to fix it.
+struct HelperBanner: View {
+    @ObservedObject var battery: BatteryController
+    @State private var showPanel = false
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "shield.lefthalf.filled").font(.title2).foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(Helper.supported ? "Установите системного помощника для полноценной работы" : "На этом Mac доступен только мониторинг").font(.callout.weight(.semibold))
+                Text(Helper.supported ? "Без него недоступны профили вентиляторов, лимит заряда, расписание, запрет сна и энергосбережение. Температуры, обороты и заряд видны и так."
+                                      : Helper.unsupportedText)
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            if Helper.supported {
+                Button("Установить…") { showPanel = true }.buttonStyle(.borderedProminent).tint(.blue)
+                    .popover(isPresented: $showPanel, arrowEdge: .bottom) { HelperPanel(battery: battery).padding(18).frame(width: 380) }
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.orange.opacity(0.10)))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.orange.opacity(0.25)))
+    }
+}
+
+/// Header pill: the helper's state at a glance, its panel one click away.
+struct HelperPill: View {
+    @ObservedObject var battery: BatteryController
+    @State private var showPanel = false
+    var body: some View {
+        Button { showPanel = true } label: {
+            Label(battery.helperMissing ? "Нужен помощник" : "Помощник", systemImage: battery.helperMissing ? "exclamationmark.shield.fill" : "checkmark.shield.fill")
+                .font(.callout.weight(.semibold))
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(Capsule().fill((battery.helperMissing ? Color.orange : Color.green).opacity(0.16)))
+                .foregroundStyle(battery.helperMissing ? Color.orange : Color.green)
+        }
+        .buttonStyle(.plain)
+        .help("Системный помощник: состояние, установка и переустановка")
+        .popover(isPresented: $showPanel, arrowEdge: .bottom) { HelperPanel(battery: battery).padding(18).frame(width: 380) }
     }
 }

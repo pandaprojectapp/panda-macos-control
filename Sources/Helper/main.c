@@ -54,17 +54,16 @@ static float rpm(uint32_t c, unsigned i, unsigned suffix) {
     memcpy(&f, v.bytes, 4);
     return f;
 }
-static bool thermalOK(uint32_t c) {
+/* CPU core temperature check: 0 = fine, 1 = hot (85 °C or more: fans go to maximum),
+   -1 = no valid reading (the sensor is gone: fans go back to macOS). */
+static int thermal(uint32_t c) {
     PandaSMCValue v;
-    if (!panda_smc_read(c, 0x54433045, &v)) return false;
-    if (v.type == 0x73703738 && v.size == 2) {
-        int16_t n = (int16_t)(((unsigned)v.bytes[0] << 8) | v.bytes[1]);
-        return n >= 256 && n < 85 * 256;
-    }
-    if (v.type == 0x666c7420 && v.size == 4) {
-        float n; memcpy(&n, v.bytes, 4); return n >= 1 && n < 85;
-    }
-    return false;
+    float n = NAN;
+    if (!panda_smc_read(c, 0x54433045, &v)) return -1;
+    if (v.type == 0x73703738 && v.size == 2) n = (float)(int16_t)(((unsigned)v.bytes[0] << 8) | v.bytes[1]) / 256.0f;
+    else if (v.type == 0x666c7420 && v.size == 4) memcpy(&n, v.bytes, 4);
+    if (!(n >= 1 && n < 130)) return -1;
+    return n >= 85 ? 1 : 0;
 }
 static bool restore(uint32_t c) {
     for (unsigned i = 0; i < 2; i++) {
@@ -74,10 +73,21 @@ static bool restore(uint32_t c) {
     }
     return owned == 0;
 }
+static void fullSpeed(uint32_t c) {
+    for (unsigned i = 0; i < 2; i++) {
+        if (!(owned & (1u << i))) continue;
+        float hi = rpm(c, i, 0x4d78);
+        if (hi > 0 && hi <= 12000 && rpm(c, i, 0x5467) != hi) {
+            uint32_t encoded; memcpy(&encoded, &hi, 4);
+            (void)panda_smc_set_fan_target(c, i, encoded);
+        }
+    }
+}
 static const char *apply(uint32_t c, unsigned requested[2], bool renewal) {
     if (renewal && owned != 3) return restore(c) ? "ERR lease-expired\n" : "ERR recovery-unconfirmed\n";
     PandaSMCValue count;
-    if (!thermalOK(c) || !panda_smc_read(c, 0x464e756d, &count) || count.type != 0x75693820 || count.size != 1 || count.bytes[0] != 2) goto error;
+    int heat = thermal(c);
+    if (heat < 0 || !panda_smc_read(c, 0x464e756d, &count) || count.type != 0x75693820 || count.size != 1 || count.bytes[0] != 2) goto error;
     float targets[2];
     for (unsigned i = 0; i < 2; i++) {
         int currentMode = mode(c, i);
@@ -85,7 +95,7 @@ static const char *apply(uint32_t c, unsigned requested[2], bool renewal) {
         if (!(lo > 0 && hi >= lo && hi <= 12000) || requested[i] > 12000 || currentMode != (owned ? 1 : 0)) goto error;
         if (!owned) floorRPM[i] = rpm(c, i, 0x5467);
         if (!(floorRPM[i] > 0 && floorRPM[i] <= hi)) goto error;
-        targets[i] = fminf(hi, fmaxf(lo, fmaxf(floorRPM[i], requested[i])));
+        targets[i] = heat > 0 ? hi : fminf(hi, fmaxf(lo, fmaxf(floorRPM[i], requested[i])));
     }
     for (unsigned i = 0; i < 2; i++) {
         if (!(owned & (1u << i))) {
@@ -122,7 +132,7 @@ static void client(int fd, uint32_t c) {
     if (!size || line[size - 1] != '\n' || strlen(line) != size) return;
     const char *response = "ERR request\n";
     unsigned targets[2]; int end = 0;
-    if (!strcmp(line, "PING\n")) response = "OK PandaFanControlHelper/5\n";
+    if (!strcmp(line, "PING\n")) response = "OK PandaFanControlHelper/6\n";
     else if (!strcmp(line, "RESTORE\n")) response = restore(c) && mode(c, 0) == 0 && mode(c, 1) == 0 ? "OK restored\n" : "ERR recovery-unconfirmed\n";
     else if (sscanf(line, "APPLY %5u %5u%n", &targets[0], &targets[1], &end) == 2 && line[end] == '\n' && line[end + 1] == 0) response = apply(c, targets, false);
     else if (sscanf(line, "UPDATE %5u %5u%n", &targets[0], &targets[1], &end) == 2 && line[end] == '\n' && line[end + 1] == 0) response = apply(c, targets, true);
@@ -146,7 +156,11 @@ int main(void) {
     unlink(path);
     if (bind(server, (struct sockaddr *)&address, sizeof address) != 0 || chmod(path, 0666) != 0 || listen(server, 4) != 0) return 5;
     while (!stopping) {
-        if (owned && (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000000 >= deadline || !thermalOK(c))) (void)restore(c);
+        if (owned) {
+            int heat = thermal(c);
+            if (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000000 >= deadline || heat < 0) (void)restore(c);
+            else if (heat > 0) fullSpeed(c); /* overheating: never hand hot fans to a slower controller */
+        }
         if (sleepDeadline && now_s() >= sleepDeadline) (void)setSleepBlocked(false);
         struct pollfd p = { .fd = server, .events = POLLIN };
         if (poll(&p, 1, 250) <= 0) continue;
