@@ -26,6 +26,29 @@ import Foundation
         precondition(shifted(60, raw: 58).paused && shifted(60, raw: 58).limit == 53)
         precondition(shifted(50, raw: 52).limit == 62) // controller ahead of macOS: allow it a bit higher
         precondition(shifted(99, raw: 97, paused: false).limit < 100)
+
+        // Limit periods
+        var cal = Calendar(identifier: .gregorian); cal.timeZone = TimeZone(identifier: "UTC")!
+        func at(_ day: Int, _ h: Int, _ m: Int = 0) -> Date { // 2026-11-30 is a Monday (weekday 2)
+            cal.date(from: DateComponents(year: 2026, month: 11, day: 30 + day, hour: h, minute: m))!
+        }
+        var night = LimitPeriod(name: "Ночь", limit: 55, start: 23 * 60, end: 9 * 60, weekdays: [2]) // only Monday night
+        precondition(!night.contains(at(0, 22, 59), calendar: cal) && night.contains(at(0, 23), calendar: cal))
+        precondition(night.contains(at(1, 8, 59), calendar: cal) && !night.contains(at(1, 9), calendar: cal)) // Tuesday morning
+        precondition(!night.contains(at(1, 23), calendar: cal) && !night.contains(at(0, 3), calendar: cal))
+        night.weekdays = Set(1...7)
+        let work = LimitPeriod(name: "День", limit: 80, start: 9 * 60, end: 18 * 60)
+        let allDay = LimitPeriod(name: "Весь день", limit: 100, start: 0, end: 0, weekdays: [1])
+        precondition(allDay.contains(at(6, 13), calendar: cal) && !allDay.contains(at(0, 13), calendar: cal))
+        precondition(LimitPeriod.active([night, work], at: at(0, 12), calendar: cal)?.name == "День")
+        precondition(LimitPeriod.active([night, work], at: at(0, 20), calendar: cal) == nil)
+        var off = night; off.enabled = false
+        precondition(LimitPeriod.active([off], at: at(0, 23, 30), calendar: cal) == nil)
+        let change = LimitPeriod.nextChange([night, work], after: at(0, 12), calendar: cal)!
+        precondition(change.date == at(0, 18) && change.period == nil)
+        let change2 = LimitPeriod.nextChange([night, work], after: at(0, 18), calendar: cal)!
+        precondition(change2.date == at(0, 23) && change2.period?.name == "Ночь")
+        precondition(LimitPeriod.nextChange([], after: at(0, 12), calendar: cal) == nil)
         s.heatProtection = true; s.maxTemperature = 35
         precondition(d(40, temp: 36) == .init(limit: 40, discharge: false, paused: true, heatPaused: true))
         precondition(d(40, temp: 34, heat: true).heatPaused)    // 2 °C hysteresis

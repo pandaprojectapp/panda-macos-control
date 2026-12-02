@@ -61,3 +61,47 @@ enum ChargePolicy {
                      discharge: s.autoDischarge && pluggedIn && level > limit, paused: paused, heatPaused: false)
     }
 }
+
+/// A time window with its own charge limit, e.g. "23:00–9:00 → 55%". Outside every window the main limit applies.
+struct LimitPeriod: Codable, Identifiable, Hashable {
+    var id = UUID()
+    var enabled = true
+    var name = "Ночь"
+    var limit = 60
+    var start = 23 * 60 // minutes after midnight
+    var end = 9 * 60    // equal to start = the whole day
+    var weekdays: Set<Int> = Set(1...7) // Calendar weekday of the day the window starts; 1 = воскресенье
+
+    func contains(_ date: Date, calendar: Calendar = .current) -> Bool {
+        guard enabled, !weekdays.isEmpty else { return false }
+        let c = calendar.dateComponents([.hour, .minute, .weekday], from: date)
+        let minute = (c.hour ?? 0) * 60 + (c.minute ?? 0), day = c.weekday ?? 1
+        if start == end { return weekdays.contains(day) }
+        if start < end { return weekdays.contains(day) && minute >= start && minute < end }
+        // Overnight window: the part after midnight belongs to the previous day.
+        if minute >= start { return weekdays.contains(day) }
+        return minute < end && weekdays.contains(day == 1 ? 7 : day - 1)
+    }
+
+    /// The first enabled window in the list wins when several overlap.
+    static func active(_ periods: [LimitPeriod], at date: Date, calendar: Calendar = .current) -> LimitPeriod? {
+        periods.first { $0.contains(date, calendar: calendar) }
+    }
+
+    /// When the active window changes next (within 8 days) and which one takes over (nil = the main limit).
+    static func nextChange(_ periods: [LimitPeriod], after date: Date, calendar: Calendar = .current) -> (date: Date, period: LimitPeriod?)? {
+        let current = active(periods, at: date, calendar: calendar)?.id
+        let today = calendar.startOfDay(for: date)
+        let marks = Set((0...8).flatMap { day in
+            periods.filter(\.enabled).flatMap { [$0.start, $0.end] }.compactMap { minute -> Date? in
+                guard let d = calendar.date(byAdding: .day, value: day, to: today) else { return nil }
+                return calendar.date(bySettingHour: minute / 60, minute: minute % 60, second: 0, of: d)
+            }
+        })
+        for mark in marks.sorted() where mark > date {
+            let next = active(periods, at: mark, calendar: calendar)
+            if next?.id != current { return (mark, next) }
+        }
+        return nil
+    }
+}

@@ -392,7 +392,7 @@ enum DashboardPanel: String, CaseIterable {
                 .withSymbolConfiguration(.init(paletteColors: [.white, .systemOrange]))
             warning.toolTip = charger
         }
-        let limits = NSMenuItem(title: "Лимит заряда: \(battery.file.charge.limit)%", action: nil, keyEquivalent: "")
+        let limits = NSMenuItem(title: battery.activePeriod.map { "Лимит заряда: \($0.limit)% (\($0.name))" } ?? "Лимит заряда: \(battery.file.charge.limit)%", action: nil, keyEquivalent: "")
         let limitMenu = NSMenu()
         for value in [50, 60, 70, 80, 90, 100] {
             let item = limitMenu.addItem(withTitle: "\(value)%", action: #selector(setLimit(_:)), keyEquivalent: "")

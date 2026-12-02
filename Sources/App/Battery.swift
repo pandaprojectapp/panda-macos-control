@@ -60,6 +60,7 @@ struct BatteryFile: Codable, Equatable {
     var highEnergyThreshold = 25.0
     var includeBackground = false
     var tasks: [ScheduledTask] = []
+    var periods: [LimitPeriod] = []
     var history: [TaskRun] = []
     var runMissedTasks = false
     var lastScheduleCheck: Date?
@@ -76,7 +77,7 @@ struct BatteryFile: Codable, Equatable {
         sleepResumeLevel = v(.sleepResumeLevel, d.sleepResumeLevel); sleepResumeOnUnplug = v(.sleepResumeOnUnplug, d.sleepResumeOnUnplug)
         allowDisplaySleep = v(.allowDisplaySleep, d.allowDisplaySleep); lockOnLidClose = v(.lockOnLidClose, d.lockOnLidClose)
         muteWhenDisplayOff = v(.muteWhenDisplayOff, d.muteWhenDisplayOff); highEnergyThreshold = v(.highEnergyThreshold, d.highEnergyThreshold)
-        includeBackground = v(.includeBackground, d.includeBackground); tasks = v(.tasks, d.tasks); history = v(.history, d.history)
+        includeBackground = v(.includeBackground, d.includeBackground); tasks = v(.tasks, d.tasks); periods = v(.periods, d.periods); history = v(.history, d.history)
         runMissedTasks = v(.runMissedTasks, d.runMissedTasks); lastScheduleCheck = v(.lastScheduleCheck, d.lastScheduleCheck)
         appearance = v(.appearance, d.appearance)
     }
@@ -107,6 +108,17 @@ enum Helper {
     @Published private(set) var samples: [BatterySample] = []
     @Published private(set) var lowPowerBattery: Bool?
     @Published private(set) var lowPowerAdapter: Bool?
+    /// The schedule window in force right now; nil = the main limit from "Лимит заряда".
+    @Published private(set) var activePeriod: LimitPeriod?
+
+    /// Charge settings after the schedule: an active window enables management with its own limit.
+    var effectiveCharge: ChargeSettings {
+        var s = file.charge
+        if let activePeriod { s.limit = activePeriod.limit; s.enabled = true }
+        return s
+    }
+    /// The limit in force now, nil when charge management is off.
+    var currentLimit: Int? { effectiveCharge.enabled ? effectiveCharge.limit : nil }
     private var oldFile: BatteryFile
     private var inflowAssertion: IOPMAssertionID = 0
     private var discharging: Bool { inflowAssertion != 0 }
@@ -176,9 +188,15 @@ enum Helper {
             samples.append(BatterySample(date: Date(), level: b.level, temperature: b.temperature, watts: b.batteryWatts))
             if samples.count > 2880 { samples.removeFirst(samples.count - 2880) }
         }
+        let period = LimitPeriod.active(file.periods, at: Date())
+        if period != activePeriod {
+            if let period { log("Период «\(period.name)»", "лимит \(period.limit)%") }
+            else if let activePeriod { log("Период «\(activePeriod.name)» закончился", file.charge.enabled ? "лимит \(file.charge.limit)%" : "без лимита") }
+            activePeriod = period
+        }
         advanceModes(b)
         runSchedule()
-        let d = ChargePolicy.decide(file.charge, mode: file.mode, step: file.calibration, pauseLevel: file.pauseLevel,
+        let d = ChargePolicy.decide(effectiveCharge, mode: file.mode, step: file.calibration, pauseLevel: file.pauseLevel,
                                     level: b.level, controlLevel: b.controlLevel, temperature: b.temperature, pluggedIn: b.physicallyConnected,
                                     wasPaused: decision?.paused ?? false, wasHeatPaused: decision?.heatPaused ?? false)
         decision = d
@@ -193,7 +211,7 @@ enum Helper {
             case .chargeFull where b.level >= 100: file.calibration = .dischargeLow
             case .dischargeLow where b.level <= 10: file.calibration = .rechargeFull
             case .rechargeFull where b.level >= 100: file.calibration = .dischargeToLimit
-            case .dischargeToLimit where b.level <= file.charge.limit:
+            case .dischargeToLimit where b.level <= effectiveCharge.limit:
                 file.calibration = nil; file.charge.lastCalibration = Date(); log("Калибровка", "завершена")
             default: break
             }
@@ -201,7 +219,7 @@ enum Helper {
         }
         switch file.mode {
         case .fullCharge where b.level >= 100 && !b.physicallyConnected: file.mode = .normal
-        case .discharge where b.level <= file.charge.limit: file.mode = .normal
+        case .discharge where b.level <= effectiveCharge.limit: file.mode = .normal
         default: break
         }
         let weeks = file.charge.calibrationWeeks
@@ -367,6 +385,7 @@ enum Helper {
 
     func handle(_ url: URL) {
         let parts = ([url.host ?? ""] + url.pathComponents.filter { $0 != "/" }).filter { !$0.isEmpty }
+        guard !parts.isEmpty else { return } // bare "pandacontrol://" just brings the app forward
         let action: TaskAction?
         switch parts.first {
         case "full-charge": action = .fullCharge

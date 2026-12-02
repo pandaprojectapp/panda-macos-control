@@ -12,7 +12,7 @@ enum BatterySection: String, CaseIterable, Identifiable {
         case .charging: "До скольких % заряжать"
         case .sleep: "Не засыпать с закрытой крышкой"
         case .power: "Экономия и прожорливые приложения"
-        case .schedule: "Действия в нужное время"
+        case .schedule: "Лимит по часам и действия"
         case .commands: "Управление из «Команд» и Терминала"
         case .appearance: "Строка меню, Dock, тема"
         }
@@ -86,7 +86,7 @@ struct BatteryDashboard: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top, spacing: 12) {
                 Card(title: "Уровень заряда", icon: "battery.100") {
-                    HStack { Spacer(); BatteryRing(level: b?.level, limit: battery.file.charge.enabled ? battery.file.charge.limit : nil, charging: b?.charging == true); Spacer() }
+                    HStack { Spacer(); BatteryRing(level: b?.level, limit: battery.currentLimit, charging: b?.charging == true); Spacer() }
                     Text(battery.stateTitle).font(.callout.weight(.semibold)).frame(maxWidth: .infinity)
                     Row(name: "Лимит в SMC", value: battery.smcLimit.map { "\($0)%" } ?? "—")
                     Row(name: "Заряд по данным контроллера", value: b?.rawLevel.map { "\($0)%" } ?? "—")
@@ -136,7 +136,7 @@ struct BatteryDashboard: View {
                     AreaMark(x: .value("Время", $0.date), y: .value("%", $0.level)).interpolationMethod(.catmullRom)
                         .foregroundStyle(LinearGradient(colors: [.mint.opacity(0.6), .mint.opacity(0.05)], startPoint: .top, endPoint: .bottom))
                     LineMark(x: .value("Время", $0.date), y: .value("%", $0.level)).interpolationMethod(.catmullRom).foregroundStyle(Palette.battery)
-                    RuleMark(y: .value("Лимит", battery.file.charge.limit)).foregroundStyle(.orange).lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                    RuleMark(y: .value("Лимит", battery.currentLimit ?? 100)).foregroundStyle(.orange).lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
                 }
                 .chartYScale(domain: 0...100).frame(height: 120)
                 .overlay { if battery.samples.count < 2 { Text("График появится через минуту").font(.caption).foregroundStyle(.secondary) } }
@@ -165,9 +165,14 @@ struct ChargingSettingsView: View {
         VStack(alignment: .leading, spacing: 14) {
           Card(title: "Лимит заряда", icon: "battery.75") {
             Toggle("Управлять зарядкой", isOn: $battery.file.charge.enabled).toggleStyle(.switch)
+            if let p = battery.activePeriod {
+                Label("Сейчас по расписанию действует «\(p.name)» — лимит \(p.limit)%. Ниже — основной лимит, он вернётся после периода.", systemImage: "calendar.badge.clock")
+                    .font(.callout).foregroundStyle(.indigo).fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Text("\(battery.file.charge.limit)%").font(.system(size: 34, weight: .bold, design: .rounded)).monospacedDigit().foregroundStyle(Palette.battery).frame(width: 96, alignment: .leading)
                 Slider(value: Binding(get: { Double(battery.file.charge.limit) }, set: { battery.file.charge.limit = Int($0) }), in: 20...100, step: 1).tint(.mint)
+                Stepper("", value: $battery.file.charge.limit, in: 20...100).labelsHidden().help("Точнее на 1%")
             }
             Text("Лимит хранится в контроллере SMC, поэтому действует, даже когда Mac спит, выключен или Panda закрыта.")
                 .font(.caption).foregroundStyle(.secondary)
@@ -178,8 +183,8 @@ struct ChargingSettingsView: View {
                 Button("Обычный режим") { battery.setMode(.normal) }.disabled(battery.file.mode == .normal)
             }
             .buttonStyle(.bordered)
-            .disabled(!battery.file.charge.enabled)
-            if !battery.file.charge.enabled {
+            .disabled(battery.currentLimit == nil)
+            if battery.currentLimit == nil {
                 Text("Включите «Управлять зарядкой», чтобы использовать лимит и режимы. Сейчас Mac заряжается до 100%, как обычно.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
           }
@@ -277,43 +282,285 @@ struct PowerSettingsView: View {
 
 struct ScheduleView: View {
     @ObservedObject var battery: BatteryController
-    private let weekdayNames = ["Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"]
-    private let templates: [(String, ScheduledTask)] = [
+    static let weekdayNames = ["Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"]
+    static let colors: [Color] = [.indigo, .orange, .pink, .teal, .purple, .blue]
+    private let periodTemplates: [(String, LimitPeriod)] = [
+        ("Ночь 23:00–9:00 → 55%", LimitPeriod(name: "Ночь", limit: 55, start: 23 * 60, end: 9 * 60)),
+        ("Работа в будни 9:00–18:00 → 80%", LimitPeriod(name: "Работа", limit: 80, start: 9 * 60, end: 18 * 60, weekdays: [2, 3, 4, 5, 6])),
+        ("Выходные целиком → 100%", LimitPeriod(name: "Выходные", limit: 100, start: 0, end: 0, weekdays: [1, 7])),
+    ]
+    private let taskTemplates: [(String, ScheduledTask)] = [
         ("Полная зарядка утром в будни", ScheduledTask(hour: 7, minute: 0, weekdays: [2, 3, 4, 5, 6], action: .fullCharge)),
         ("Обычный режим вечером", ScheduledTask(hour: 21, minute: 0, action: .resume)),
         ("Калибровка по воскресеньям", ScheduledTask(hour: 10, minute: 0, weekdays: [1], action: .calibrate)),
-        ("Лимит 60% на ночь", ScheduledTask(hour: 23, minute: 0, action: .setLimit(60))),
     ]
-    private let actions: [TaskAction] = [.fullCharge, .pause, .resume, .discharge, .calibrate, .setLimit(60), .setLimit(80), .blockSleep, .allowSleep, .lowPower(.always), .lowPower(.never)]
+    /// `.setLimit(-1)` stands for "change the main limit"; its value is edited next to the picker.
+    private let actions: [TaskAction] = [.fullCharge, .pause, .resume, .discharge, .calibrate, .setLimit(-1), .blockSleep, .allowSleep, .lowPower(.always), .lowPower(.never)]
 
     var body: some View {
-        Card(title: "Действия по расписанию", icon: "calendar", tint: Palette.fans) {
-            if battery.file.tasks.isEmpty { Text("Нажмите «+», чтобы добавить задачу, или выберите шаблон.").foregroundStyle(.secondary) }
-            ForEach($battery.file.tasks) { $task in
-                HStack {
-                    Toggle("", isOn: $task.enabled).labelsHidden()
-                    Picker("", selection: $task.action) { ForEach(actions, id: \.self) { Text($0.title).tag($0) } }.labelsHidden().frame(width: 220)
-                    Stepper(String(format: "%02d:%02d", task.hour, task.minute), value: Binding(get: { task.hour * 60 + task.minute }, set: { task.hour = ($0 / 60 + 24) % 24; task.minute = ($0 % 60 + 60) % 60 }), step: 15).monospacedDigit()
-                    ForEach(1...7, id: \.self) { day in
-                        let d = day % 7 + 1 // начинаем неделю с понедельника
-                        Toggle(weekdayNames[d - 1], isOn: Binding(get: { task.weekdays.contains(d) }, set: { if $0 { task.weekdays.insert(d) } else { task.weekdays.remove(d) } }))
-                            .toggleStyle(.button).controlSize(.small)
-                    }
-                    Button { battery.file.tasks.removeAll { $0.id == task.id } } label: { Image(systemName: "trash") }.buttonStyle(.borderless)
+        VStack(alignment: .leading, spacing: 14) {
+            Card(title: "Сейчас", icon: "clock.fill", tint: Palette.battery) { status }
+            Card(title: "Неделя", icon: "calendar", tint: Palette.heat) {
+                WeekCalendar(periods: battery.file.periods, tasks: battery.file.tasks, baseLimit: battery.file.charge.enabled ? battery.file.charge.limit : nil, color: color(of:))
+            }
+            Card(title: "Лимит по времени", icon: "calendar.badge.clock", tint: Palette.fans) { periods }
+            Card(title: "Разовые действия", icon: "bolt.badge.clock", tint: Palette.system) { tasks }
+            Card(title: "История", icon: "list.bullet", tint: Palette.battery) { history }
+        }
+    }
+
+    private func color(of period: LimitPeriod) -> Color {
+        let i = battery.file.periods.firstIndex { $0.id == period.id } ?? 0
+        return Self.colors[i % Self.colors.count]
+    }
+
+    private static func when(_ date: Date) -> String {
+        Calendar.current.isDateInToday(date) ? date.formatted(date: .omitted, time: .shortened)
+            : Calendar.current.isDateInTomorrow(date) ? "завтра в " + date.formatted(date: .omitted, time: .shortened)
+            : date.formatted(.dateTime.weekday(.wide).hour().minute())
+    }
+
+    @ViewBuilder private var status: some View {
+        let main = battery.file.charge.enabled ? "основной лимит \(battery.file.charge.limit)%" : "без лимита (заряд до 100%)"
+        if let p = battery.activePeriod {
+            Text("Действует «\(p.name)»: лимит \(p.limit)%").font(.title3.bold()).foregroundStyle(color(of: p))
+        } else {
+            Text("Действует \(main)").font(.title3.bold())
+        }
+        if let next = LimitPeriod.nextChange(battery.file.periods, after: Date()) {
+            Text(next.period.map { "\(Self.when(next.date).capitalizedFirst) включится «\($0.name)» — лимит \($0.limit)%" }
+                 ?? "\(Self.when(next.date).capitalizedFirst) вернётся \(main)").foregroundStyle(.secondary)
+        } else if battery.file.periods.isEmpty {
+            Text("Добавьте период ниже — например, держать 55% ночью, а днём заряжать как обычно.").foregroundStyle(.secondary)
+        }
+        if battery.file.mode != .normal || battery.file.calibration != nil {
+            Label("Сейчас включён ручной режим «\(battery.stateTitle)» — он важнее расписания. Расписание продолжит работу после «Обычного режима».", systemImage: "info.circle")
+                .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder private var periods: some View {
+        Text("В указанные часы Panda держит свой лимит, а в остальное время — основной из раздела «Лимит заряда». Если периоды пересекаются, действует тот, что выше в списке.")
+            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        ForEach($battery.file.periods) { $period in
+            PeriodRow(period: $period, color: color(of: period), isFirst: battery.file.periods.first?.id == period.id,
+                      moveUp: { if let i = battery.file.periods.firstIndex(where: { $0.id == period.id }), i > 0 { battery.file.periods.swapAt(i, i - 1) } },
+                      delete: { battery.file.periods.removeAll { $0.id == period.id } })
+        }
+        HStack {
+            Button { battery.file.periods.append(LimitPeriod(name: "Период \(battery.file.periods.count + 1)", limit: battery.file.charge.limit)) } label: { Label("Добавить период", systemImage: "plus") }
+            Menu("Шаблоны") { ForEach(periodTemplates, id: \.0) { t in Button(t.0) { var p = t.1; p.id = UUID(); battery.file.periods.append(p) } } }.fixedSize()
+        }
+    }
+
+    @ViewBuilder private var tasks: some View {
+        Text("Один раз в заданное время: включить режим, поменять основной лимит, запретить сон и т.п.").font(.caption).foregroundStyle(.secondary)
+        ForEach($battery.file.tasks) { $task in
+            HStack(spacing: 8) {
+                Toggle("", isOn: $task.enabled).labelsHidden().toggleStyle(.switch).controlSize(.small)
+                DatePicker("", selection: TimeBinding.date(Binding(get: { task.hour * 60 + task.minute }, set: { task.hour = $0 / 60; task.minute = $0 % 60 })), displayedComponents: .hourAndMinute).labelsHidden().fixedSize()
+                Picker("", selection: Binding(get: { if case .setLimit = task.action { return TaskAction.setLimit(-1) }; return task.action },
+                                              set: { task.action = $0 == .setLimit(-1) ? .setLimit(battery.file.charge.limit) : $0 })) {
+                    ForEach(actions, id: \.self) { Text($0 == .setLimit(-1) ? "Основной лимит" : $0.title).tag($0) }
+                }.labelsHidden().frame(width: 200)
+                if case .setLimit(let n) = task.action {
+                    LimitField(limit: Binding(get: { n }, set: { task.action = .setLimit($0) }))
                 }
-            }
-            HStack {
-                Button { battery.file.tasks.append(ScheduledTask()) } label: { Image(systemName: "plus") }
-                Menu("Шаблоны") { ForEach(templates, id: \.0) { t in Button(t.0) { var task = t.1; task.id = UUID(); battery.file.tasks.append(task) } } }.frame(width: 140)
-            }
-            Toggle("Автоматически выполнять пропущенные задачи (если Mac спал или был выключен)", isOn: $battery.file.runMissedTasks)
-            Divider()
-            Text("История задач").font(.headline)
-            if battery.file.history.isEmpty { Text("Здесь появятся выполненные задачи.").foregroundStyle(.secondary) }
-            ForEach(battery.file.history.prefix(30)) { run in
-                HStack { Text(run.date.formatted(date: .abbreviated, time: .shortened)).monospacedDigit().foregroundStyle(.secondary); Text(run.title); Spacer(); Text(run.result).foregroundStyle(.secondary) }.font(.callout)
+                WeekdayPicker(days: $task.weekdays)
+                Spacer(minLength: 0)
+                Button { battery.file.tasks.removeAll { $0.id == task.id } } label: { Image(systemName: "trash") }.buttonStyle(.borderless).help("Удалить")
             }
         }
+        HStack {
+            Button { battery.file.tasks.append(ScheduledTask()) } label: { Label("Добавить действие", systemImage: "plus") }
+            Menu("Шаблоны") { ForEach(taskTemplates, id: \.0) { t in Button(t.0) { var task = t.1; task.id = UUID(); battery.file.tasks.append(task) } } }.fixedSize()
+        }
+        Toggle("Выполнять пропущенные действия, если Mac спал или был выключен", isOn: $battery.file.runMissedTasks)
+    }
+
+    @ViewBuilder private var history: some View {
+        if battery.file.history.isEmpty { Text("Здесь появятся выполненные действия и смена периодов.").foregroundStyle(.secondary) }
+        ForEach(battery.file.history.prefix(30)) { run in
+            HStack { Text(run.date.formatted(date: .abbreviated, time: .shortened)).monospacedDigit().foregroundStyle(.secondary); Text(run.title); Spacer(); Text(run.result).foregroundStyle(.secondary) }.font(.callout)
+        }
+    }
+}
+
+private extension String { var capitalizedFirst: String { prefix(1).uppercased() + dropFirst() } }
+
+enum TimeBinding {
+    /// Minutes after midnight as a Date for an hour-and-minute picker.
+    static func date(_ minutes: Binding<Int>) -> Binding<Date> {
+        Binding(get: { Calendar.current.date(bySettingHour: minutes.wrappedValue / 60, minute: minutes.wrappedValue % 60, second: 0, of: Date()) ?? Date() },
+                set: { let c = Calendar.current.dateComponents([.hour, .minute], from: $0); minutes.wrappedValue = (c.hour ?? 0) * 60 + (c.minute ?? 0) })
+    }
+}
+
+/// Any limit 20–100: type it or nudge it by one.
+struct LimitField: View {
+    @Binding var limit: Int
+    var body: some View {
+        HStack(spacing: 2) {
+            NumberField(placeholder: "%", value: Double(limit)) { v in
+                guard v.rounded() == v, (20...100).contains(Int(v)) else { return false }
+                limit = Int(v); return true
+            }
+            .frame(width: 42).multilineTextAlignment(.trailing)
+            Text("%")
+            Stepper("", value: $limit, in: 20...100).labelsHidden()
+        }
+        .help("Лимит заряда от 20 до 100%")
+    }
+}
+
+struct WeekdayPicker: View {
+    @Binding var days: Set<Int>
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(1...7, id: \.self) { i in
+                let d = i % 7 + 1 // неделя с понедельника
+                Toggle(ScheduleView.weekdayNames[d - 1], isOn: Binding(get: { days.contains(d) }, set: { if $0 { days.insert(d) } else { days.remove(d) } }))
+                    .toggleStyle(.button).controlSize(.small)
+            }
+        }
+    }
+}
+
+private struct PeriodRow: View {
+    @Binding var period: LimitPeriod
+    let color: Color
+    let isFirst: Bool
+    let moveUp: () -> Void
+    let delete: () -> Void
+
+    private var hint: String {
+        if period.weekdays.isEmpty { return "не выбран ни один день — период не действует" }
+        if period.start == period.end { return "весь день" }
+        let len = (period.end - period.start + 1440) % 1440
+        return (period.start > period.end ? "через полночь, " : "") + "\(len / 60) ч" + (len % 60 > 0 ? " \(len % 60) мин" : "")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Toggle("", isOn: $period.enabled).labelsHidden().toggleStyle(.switch).controlSize(.small)
+                Circle().fill(color).frame(width: 10, height: 10)
+                TextField("Название", text: $period.name).frame(width: 140)
+                Spacer()
+                Text("Лимит").foregroundStyle(.secondary)
+                LimitField(limit: $period.limit)
+                Button(action: moveUp) { Image(systemName: "arrow.up") }.buttonStyle(.borderless).disabled(isFirst).help("Поднять выше — важнее при пересечении")
+                Button(action: delete) { Image(systemName: "trash") }.buttonStyle(.borderless).help("Удалить период")
+            }
+            HStack(spacing: 8) {
+                Text("с").foregroundStyle(.secondary)
+                DatePicker("", selection: TimeBinding.date($period.start), displayedComponents: .hourAndMinute).labelsHidden().fixedSize()
+                Text("до").foregroundStyle(.secondary)
+                DatePicker("", selection: TimeBinding.date($period.end), displayedComponents: .hourAndMinute).labelsHidden().fixedSize()
+                WeekdayPicker(days: $period.weekdays)
+                Text(hint).font(.caption).foregroundStyle(period.weekdays.isEmpty ? .orange : .secondary).lineLimit(1)
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 10).fill(color.opacity(period.enabled ? 0.10 : 0.03)))
+        .opacity(period.enabled ? 1 : 0.6)
+    }
+}
+
+/// A week at a glance: one 24-hour strip per day (Пн–Вс) with the limit periods in colour
+/// and one-shot actions as dots; today is highlighted and carries a "now" marker.
+private struct WeekCalendar: View {
+    let periods: [LimitPeriod]
+    let tasks: [ScheduledTask]
+    let baseLimit: Int?
+    let color: (LimitPeriod) -> Color
+
+    var body: some View {
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        let weekday = calendar.component(.weekday, from: today)
+        let monday = calendar.date(byAdding: .day, value: -((weekday + 5) % 7), to: today) ?? today
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Spacer().frame(width: 34)
+                HStack { ForEach(["0", "6", "12", "18", "24"], id: \.self) { Text($0); if $0 != "24" { Spacer() } } }
+                    .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+            }
+            ForEach(0..<7, id: \.self) { offset in
+                let day = calendar.date(byAdding: .day, value: offset, to: monday) ?? monday
+                DayStrip(day: day, isToday: day == today, periods: periods, tasks: tasks, baseLimit: baseLimit, color: color)
+            }
+            HStack(spacing: 12) {
+                legend(DayStrip.baseColor(baseLimit), baseLimit.map { "основной лимит · \($0)%" } ?? "без лимита")
+                ForEach(periods.filter(\.enabled)) { p in legend(color(p), "\(p.name) · \(p.limit)%") }
+                if tasks.contains(where: \.enabled) {
+                    HStack(spacing: 4) { Circle().fill(.white).overlay(Circle().strokeBorder(.purple, lineWidth: 2)).frame(width: 9, height: 9); Text("разовое действие") }
+                }
+            }
+            .font(.caption)
+        }
+    }
+
+    private func legend(_ c: Color, _ title: String) -> some View {
+        HStack(spacing: 4) { RoundedRectangle(cornerRadius: 2).fill(c).frame(width: 10, height: 10); Text(title) }
+    }
+}
+
+private struct DayStrip: View {
+    let day: Date
+    let isToday: Bool
+    let periods: [LimitPeriod]
+    let tasks: [ScheduledTask]
+    let baseLimit: Int?
+    let color: (LimitPeriod) -> Color
+
+    static func baseColor(_ limit: Int?) -> Color { limit == nil ? Color.gray.opacity(0.22) : Color.mint.opacity(0.35) }
+
+    var body: some View {
+        let weekday = Calendar.current.component(.weekday, from: day)
+        let slots = (0..<96).map { LimitPeriod.active(periods, at: day.addingTimeInterval(Double($0) * 900)) } // 15-minute steps
+        let dayTasks = tasks.filter { $0.enabled && $0.weekdays.contains(weekday) }
+        HStack(spacing: 8) {
+            Text(ScheduleView.weekdayNames[weekday - 1])
+                .font(.caption.weight(isToday ? .bold : .medium))
+                .foregroundStyle(isToday ? Color.white : Color.secondary)
+                .frame(width: 34, height: 20)
+                .background { if isToday { Capsule().fill(Palette.fans) } }
+            GeometryReader { g in
+                ZStack(alignment: .leading) {
+                    Canvas { ctx, size in
+                        let w = size.width / 96
+                        // Merge equal neighbouring slots into one block, labelled when it is wide enough.
+                        var i = 0
+                        while i < slots.count {
+                            var j = i
+                            while j + 1 < slots.count, slots[j + 1]?.id == slots[i]?.id { j += 1 }
+                            let rect = CGRect(x: Double(i) * w, y: 0, width: Double(j - i + 1) * w, height: size.height)
+                            ctx.fill(Path(rect), with: .color(slots[i].map(color) ?? Self.baseColor(baseLimit)))
+                            if let limit = slots[i]?.limit ?? baseLimit, rect.width > 34 {
+                                ctx.draw(Text("\(limit)%").font(.system(size: 9, weight: .bold, design: .rounded))
+                                    .foregroundColor(slots[i] == nil ? .secondary : .white), at: CGPoint(x: rect.midX, y: rect.midY))
+                            }
+                            i = j + 1
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                    if isToday {
+                        let now = Date().timeIntervalSince(day) / 86_400
+                        Capsule().fill(Color.primary).frame(width: 2, height: g.size.height + 6).offset(x: now * g.size.width - 1)
+                    }
+                    ForEach(dayTasks) { task in
+                        Circle().fill(.white).overlay(Circle().strokeBorder(.purple, lineWidth: 2)).frame(width: 10, height: 10)
+                            .offset(x: Double(task.hour * 60 + task.minute) / 1440 * g.size.width - 5)
+                            .help(String(format: "%02d:%02d — ", task.hour, task.minute) + task.action.title)
+                    }
+                }
+                .frame(maxHeight: .infinity)
+            }
+            .frame(height: 18)
+        }
+        .padding(.vertical, 1)
+        .opacity(isToday ? 1 : 0.85)
     }
 }
 
