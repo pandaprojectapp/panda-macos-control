@@ -56,6 +56,24 @@ import Foundation
         let lunch = LimitPeriod(name: "Обед", limit: 70, start: 12 * 60, end: 14 * 60, weekdays: [2])
         let o = LimitPeriod.overlaps([night, work, lunch])
         precondition(o[lunch.id] == ["День"] && o[work.id] == ["Обед"] && o[night.id] == nil)
+
+        // Keep until unplugged
+        var full = LimitPeriod(name: "Полная", limit: 100, start: 6 * 60, end: 9 * 60); full.keepUntilUnplugged = true
+        let job = LimitPeriod(name: "Работа", limit: 60, start: 9 * 60, end: 23 * 60)
+        func hold(_ scheduled: LimitPeriod?, prev: LimitPeriod?, held: UUID? = nil, plugged: Bool = true) -> (period: LimitPeriod?, held: UUID?) {
+            LimitPeriod.applyingHold(scheduled: scheduled, previous: prev, held: held, periods: [full, job], mainLimit: 50, pluggedIn: plugged)
+        }
+        precondition(hold(job, prev: full) == (full, full.id))              // 9:00 on the adapter: stay at 100%
+        precondition(hold(job, prev: full, held: full.id) == (full, full.id)) // still plugged: keep holding
+        precondition(hold(job, prev: full, held: full.id, plugged: false) == (job, nil)) // unplugged: schedule again
+        precondition(hold(job, prev: full, plugged: false) == (job, nil))
+        precondition(hold(nil, prev: full) == (full, full.id))              // main limit lower: hold too
+        var low = full; low.limit = 40
+        precondition(LimitPeriod.applyingHold(scheduled: job, previous: low, held: nil, periods: [low, job], mainLimit: 50, pluggedIn: true) == (job, nil)) // next is higher: just charge
+        precondition(hold(full, prev: full, held: full.id) == (full, nil))  // the period itself runs again
+        precondition(hold(full, prev: job) == (full, nil))                   // option off on the previous period
+        let old = try! JSONDecoder().decode(LimitPeriod.self, from: #"{"name":"Старый","limit":55,"start":0,"end":60,"weekdays":[1]}"#.data(using: .utf8)!)
+        precondition(old.name == "Старый" && !old.keepUntilUnplugged && old.enabled) // settings from 1.1.0 still load
         s.heatProtection = true; s.maxTemperature = 35
         precondition(d(40, temp: 36) == .init(limit: 40, discharge: false, paused: true, heatPaused: true))
         precondition(d(40, temp: 34, heat: true).heatPaused)    // 2 °C hysteresis

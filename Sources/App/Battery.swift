@@ -62,6 +62,8 @@ struct BatteryFile: Codable, Equatable {
     var tasks: [ScheduledTask] = []
     var periods: [LimitPeriod] = []
     var periodSkip: PeriodSkip?
+    /// A finished period kept on because the adapter is still connected ("держать до отключения адаптера").
+    var heldPeriod: UUID?
     var history: [TaskRun] = []
     var runMissedTasks = false
     var lastScheduleCheck: Date?
@@ -78,7 +80,7 @@ struct BatteryFile: Codable, Equatable {
         sleepResumeLevel = v(.sleepResumeLevel, d.sleepResumeLevel); sleepResumeOnUnplug = v(.sleepResumeOnUnplug, d.sleepResumeOnUnplug)
         allowDisplaySleep = v(.allowDisplaySleep, d.allowDisplaySleep); lockOnLidClose = v(.lockOnLidClose, d.lockOnLidClose)
         muteWhenDisplayOff = v(.muteWhenDisplayOff, d.muteWhenDisplayOff); highEnergyThreshold = v(.highEnergyThreshold, d.highEnergyThreshold)
-        includeBackground = v(.includeBackground, d.includeBackground); tasks = v(.tasks, d.tasks); periods = v(.periods, d.periods); periodSkip = v(.periodSkip, d.periodSkip); history = v(.history, d.history)
+        includeBackground = v(.includeBackground, d.includeBackground); tasks = v(.tasks, d.tasks); periods = v(.periods, d.periods); periodSkip = v(.periodSkip, d.periodSkip); heldPeriod = v(.heldPeriod, d.heldPeriod); history = v(.history, d.history)
         runMissedTasks = v(.runMissedTasks, d.runMissedTasks); lastScheduleCheck = v(.lastScheduleCheck, d.lastScheduleCheck)
         appearance = v(.appearance, d.appearance)
     }
@@ -191,7 +193,15 @@ enum Helper {
         }
         if let skip = file.periodSkip, skip.until <= Date() { file.periodSkip = nil }
         // The scheduler is part of charge management: with management off, periods do nothing.
-        let period = file.charge.enabled ? LimitPeriod.active(file.periods.filter { $0.id != file.periodSkip?.id }, at: Date()) : nil
+        let scheduled = file.charge.enabled ? LimitPeriod.active(file.periods.filter { $0.id != file.periodSkip?.id }, at: Date()) : nil
+        let resolved = LimitPeriod.applyingHold(scheduled: scheduled, previous: activePeriod, held: file.heldPeriod,
+                                                periods: file.charge.enabled ? file.periods : [], mainLimit: file.charge.limit, pluggedIn: b.physicallyConnected)
+        if resolved.held != file.heldPeriod {
+            if let id = resolved.held, let p = file.periods.first(where: { $0.id == id }) { log("Период «\(p.name)» продлён", "до отключения адаптера") }
+            else if !b.physicallyConnected { log("Адаптер отключён", "расписание продолжается") }
+            file.heldPeriod = resolved.held
+        }
+        let period = resolved.period
         if period?.id != activePeriod?.id { // log real switches only, not edits of the running period
             if let period { log("Период «\(period.name)»", "лимит \(period.limit)%") }
             else if let activePeriod { log("Период «\(activePeriod.name)» закончился", file.charge.enabled ? "лимит \(file.charge.limit)%" : "управление выключено") }
@@ -360,7 +370,11 @@ enum Helper {
         }
         if let n { file.charge.limit = n }
         if let enabled { file.charge.enabled = enabled }
-        if how == .skipPeriod, let p = activePeriod, let until = p.occurrenceEnd(after: Date()) {
+        if how == .skipPeriod, let p = activePeriod, file.heldPeriod == p.id { // a held period simply ends
+            if n != nil { file.charge.enabled = true }
+            file.heldPeriod = nil
+            log("Период «\(p.name)»", "удержание отменено")
+        } else if how == .skipPeriod, let p = activePeriod, let until = p.occurrenceEnd(after: Date()) {
             if n != nil { file.charge.enabled = true } // "set N% now" means the main limit must work now
             file.periodSkip = PeriodSkip(id: p.id, until: until)
             log("Период «\(p.name)» пропущен", "до " + until.formatted(date: .omitted, time: .shortened))
@@ -371,6 +385,12 @@ enum Helper {
     /// The question shown when the main limit changes during a period: title and the three answers.
     func limitQuestion(limit n: Int) -> (title: String, choices: [(String, LimitChoice)])? {
         guard let p = activePeriod else { return nil }
+        if file.heldPeriod == p.id {
+            return ("«\(p.name)» — \(p.limit)% держится до отключения адаптера", [
+                ("Изменить «\(p.name)» на \(n)%", .editPeriod),
+                ("Включить \(n)% сейчас, удержание отменить", .skipPeriod),
+                ("Только основной лимит \(n)%", .mainOnly)])
+        }
         let end = p.occurrenceEnd(after: Date())?.formatted(date: .omitted, time: .shortened) ?? "конца периода"
         let title = "Сейчас действует расписание «\(p.name)» — \(p.limit)% (до \(end))"
         return (title, [("Изменить «\(p.name)» на \(n)%", .editPeriod),

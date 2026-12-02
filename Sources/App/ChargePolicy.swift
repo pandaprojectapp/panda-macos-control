@@ -71,6 +71,9 @@ struct LimitPeriod: Codable, Identifiable, Hashable {
     var start = 23 * 60 // minutes after midnight
     var end = 9 * 60    // equal to start = the whole day
     var weekdays: Set<Int> = Set(1...7) // Calendar weekday of the day the window starts; 1 = воскресенье
+    /// When the window ends while the Mac is still on the adapter and the next limit is lower,
+    /// keep this window's limit (no discharge) until the adapter is unplugged.
+    var keepUntilUnplugged = false
 
     func contains(_ date: Date, calendar: Calendar = .current) -> Bool {
         let c = calendar.dateComponents([.hour, .minute, .weekday], from: date)
@@ -131,4 +134,31 @@ struct LimitPeriod: Codable, Identifiable, Hashable {
 struct PeriodSkip: Codable, Equatable {
     var id: UUID
     var until: Date
+}
+
+extension LimitPeriod {
+    // Tolerant decoding: settings saved before a field existed still load.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = LimitPeriod()
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? d.id
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? d.enabled
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? d.name
+        limit = try c.decodeIfPresent(Int.self, forKey: .limit) ?? d.limit
+        start = try c.decodeIfPresent(Int.self, forKey: .start) ?? d.start
+        end = try c.decodeIfPresent(Int.self, forKey: .end) ?? d.end
+        weekdays = try c.decodeIfPresent(Set<Int>.self, forKey: .weekdays) ?? d.weekdays
+        keepUntilUnplugged = try c.decodeIfPresent(Bool.self, forKey: .keepUntilUnplugged) ?? d.keepUntilUnplugged
+    }
+
+    /// The period in force once "keep until unplugged" is applied, and which period is being held.
+    /// `scheduled` is what the clock says, `previous` what ran on the last tick, `held` the period already held.
+    static func applyingHold(scheduled: LimitPeriod?, previous: LimitPeriod?, held: UUID?, periods: [LimitPeriod],
+                             mainLimit: Int, pluggedIn: Bool) -> (period: LimitPeriod?, held: UUID?) {
+        guard pluggedIn else { return (scheduled, nil) }
+        let candidate = held ?? (previous?.keepUntilUnplugged == true && previous?.id != scheduled?.id ? previous?.id : nil)
+        guard let candidate, let p = periods.first(where: { $0.id == candidate && $0.enabled && $0.keepUntilUnplugged }),
+              p.id != scheduled?.id, p.limit > (scheduled?.limit ?? mainLimit) else { return (scheduled, nil) }
+        return (p, p.id)
+    }
 }

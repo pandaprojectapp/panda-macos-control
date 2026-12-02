@@ -178,7 +178,7 @@ struct ChargingSettingsView: View {
             Toggle("Управлять зарядкой", isOn: Binding(get: { battery.file.charge.enabled }, set: { battery.changeMain(enabled: $0, how: .mainOnly) }))
                 .toggleStyle(.switch)
             if let p = battery.activePeriod {
-                Label("Лимит задан расписанием «\(p.name)»" + (p.occurrenceEnd(after: Date()).map { " до " + $0.formatted(date: .omitted, time: .shortened) } ?? "") + ". Основной лимит — \(battery.file.charge.limit)%: он действует в часы без расписания.", systemImage: "calendar.badge.clock")
+                Label("Лимит задан расписанием «\(p.name)»" + (battery.file.heldPeriod == p.id ? " до отключения адаптера" : p.occurrenceEnd(after: Date()).map { " до " + $0.formatted(date: .omitted, time: .shortened) } ?? "") + ". Основной лимит — \(battery.file.charge.limit)%: он действует в часы без расписания.", systemImage: "calendar.badge.clock")
                     .font(.callout).foregroundStyle(.indigo).fixedSize(horizontal: false, vertical: true)
             }
             HStack {
@@ -345,6 +345,10 @@ struct ScheduleView: View {
         } else {
             Text("Действует \(main)").font(.title3.bold())
         }
+        if let id = battery.file.heldPeriod, let p = battery.file.periods.first(where: { $0.id == id }) {
+            Label("«\(p.name)» закончился по времени, но держится, пока подключён адаптер. После отключения продолжится обычное расписание.", systemImage: "powerplug")
+                .foregroundStyle(.teal).fixedSize(horizontal: false, vertical: true)
+        }
         if let skip = battery.file.periodSkip, let p = battery.file.periods.first(where: { $0.id == skip.id }) {
             HStack {
                 Label("«\(p.name)» пропущен до \(skip.until.formatted(date: .omitted, time: .shortened)) — сейчас действует основной лимит", systemImage: "forward.end")
@@ -487,6 +491,9 @@ private struct PeriodRow: View {
                 WeekdayPicker(days: $period.weekdays)
                 Text(hint).font(.caption).foregroundStyle(period.weekdays.isEmpty ? .orange : .secondary).lineLimit(1)
             }
+            Toggle("Держать до отключения адаптера", isOn: $period.keepUntilUnplugged)
+                .toggleStyle(.checkbox).font(.caption)
+                .help("Если период закончится, а Mac ещё на зарядке и следующий лимит ниже, Panda продолжит держать лимит этого периода и не станет разряжать аккумулятор, пока вы не отключите адаптер. Если следующий лимит выше — Mac просто зарядится дальше.")
             if !overlaps.isEmpty {
                 Label("Пересекается с " + overlaps.map { "«\($0)»" }.joined(separator: ", ") + " — в общие часы действует период, который выше в списке",
                       systemImage: "exclamationmark.triangle.fill")
