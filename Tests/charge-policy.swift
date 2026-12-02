@@ -49,6 +49,9 @@ import Foundation
         let change2 = LimitPeriod.nextChange([night, work], after: at(0, 18), calendar: cal)!
         precondition(change2.date == at(0, 23) && change2.period?.name == "Ночь")
         precondition(LimitPeriod.nextChange([], after: at(0, 12), calendar: cal) == nil)
+        precondition(night.occurrenceEnd(after: at(0, 23, 30), calendar: cal) == at(1, 9)) // skip lasts until the morning
+        precondition(night.occurrenceEnd(after: at(1, 3), calendar: cal) == at(1, 9))
+        precondition(work.occurrenceEnd(after: at(0, 12), calendar: cal) == at(0, 18))
         s.heatProtection = true; s.maxTemperature = 35
         precondition(d(40, temp: 36) == .init(limit: 40, discharge: false, paused: true, heatPaused: true))
         precondition(d(40, temp: 34, heat: true).heatPaused)    // 2 °C hysteresis

@@ -419,7 +419,10 @@ enum DashboardPanel: String, CaseIterable {
         state.selectedPreset = id
     }
 
-    @objc private func setLimit(_ sender: NSMenuItem) { _ = battery.perform(.setLimit(sender.tag)) }
+    @objc private func setLimit(_ sender: NSMenuItem) {
+        LimitPrompt.change(battery, limit: sender.tag, enabled: true)
+        if battery.file.mode != .normal { battery.setMode(.normal) }
+    }
     @objc private func setChargeMode(_ sender: NSMenuItem) { (sender.representedObject as? String).flatMap(ChargeMode.init(rawValue:)).map(battery.setMode) }
     @objc private func toggleSleep() { battery.setSleepBlocked(!battery.file.sleepBlocked) }
     @objc private func quit() { NSApp.terminate(nil) }

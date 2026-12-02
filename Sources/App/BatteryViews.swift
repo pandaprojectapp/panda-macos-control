@@ -160,19 +160,34 @@ struct ChargingSettingsView: View {
     @ObservedObject var battery: BatteryController
     @State private var installing = false
     @State private var installError: String?
+    /// A slider value being dragged during a schedule period; the question comes when the drag ends.
+    @State private var draft: Int?
+    /// Applies a change at once, or asks first when a schedule period is in force.
+    private func request(limit: Int? = nil, enabled: Bool? = nil) {
+        LimitPrompt.change(battery, limit: limit, enabled: enabled)
+        draft = nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
           Card(title: "Лимит заряда", icon: "battery.75") {
-            Toggle("Управлять зарядкой", isOn: $battery.file.charge.enabled).toggleStyle(.switch)
+            Toggle("Управлять зарядкой", isOn: Binding(get: { battery.file.charge.enabled }, set: { on in
+                if on { battery.changeMain(enabled: true, how: .mainOnly) } else { request(enabled: false) } // switching on never conflicts
+            })).toggleStyle(.switch)
             if let p = battery.activePeriod {
                 Label("Сейчас по расписанию действует «\(p.name)» — лимит \(p.limit)%. Ниже — основной лимит, он вернётся после периода.", systemImage: "calendar.badge.clock")
                     .font(.callout).foregroundStyle(.indigo).fixedSize(horizontal: false, vertical: true)
             }
             HStack {
-                Text("\(battery.file.charge.limit)%").font(.system(size: 34, weight: .bold, design: .rounded)).monospacedDigit().foregroundStyle(Palette.battery).frame(width: 96, alignment: .leading)
-                Slider(value: Binding(get: { Double(battery.file.charge.limit) }, set: { battery.file.charge.limit = Int($0) }), in: 20...100, step: 1).tint(.mint)
-                Stepper("", value: $battery.file.charge.limit, in: 20...100).labelsHidden().help("Точнее на 1%")
+                Text("\(draft ?? battery.file.charge.limit)%").font(.system(size: 34, weight: .bold, design: .rounded)).monospacedDigit().foregroundStyle(Palette.battery).frame(width: 96, alignment: .leading)
+                Slider(value: Binding(get: { Double(draft ?? battery.file.charge.limit) }, set: { value in
+                    if battery.activePeriod == nil { battery.file.charge.limit = Int(value) } else { draft = Int(value) }
+                }), in: 20...100, step: 1) { editing in
+                    if !editing, let draft { request(limit: draft) }
+                }
+                .tint(.mint)
+                Stepper("", onIncrement: { request(limit: min(100, battery.file.charge.limit + 1)) },
+                        onDecrement: { request(limit: max(20, battery.file.charge.limit - 1)) }).labelsHidden().help("Точнее на 1%")
             }
             Text("Лимит хранится в контроллере SMC, поэтому действует, даже когда Mac спит, выключен или Panda закрыта.")
                 .font(.caption).foregroundStyle(.secondary)
@@ -301,7 +316,7 @@ struct ScheduleView: View {
         VStack(alignment: .leading, spacing: 14) {
             Card(title: "Сейчас", icon: "clock.fill", tint: Palette.battery) { status }
             Card(title: "Неделя", icon: "calendar", tint: Palette.heat) {
-                WeekCalendar(periods: battery.file.periods, tasks: battery.file.tasks, baseLimit: battery.file.charge.enabled ? battery.file.charge.limit : nil, color: color(of:))
+                WeekCalendar(periods: battery.file.periods, skip: battery.file.periodSkip, tasks: battery.file.tasks, baseLimit: battery.file.charge.enabled ? battery.file.charge.limit : nil, color: color(of:))
             }
             Card(title: "Лимит по времени", icon: "calendar.badge.clock", tint: Palette.fans) { periods }
             Card(title: "Разовые действия", icon: "bolt.badge.clock", tint: Palette.system) { tasks }
@@ -327,7 +342,14 @@ struct ScheduleView: View {
         } else {
             Text("Действует \(main)").font(.title3.bold())
         }
-        if let next = LimitPeriod.nextChange(battery.file.periods, after: Date()) {
+        if let skip = battery.file.periodSkip, let p = battery.file.periods.first(where: { $0.id == skip.id }) {
+            HStack {
+                Label("«\(p.name)» пропущен до \(skip.until.formatted(date: .omitted, time: .shortened)) — сейчас действует основной лимит", systemImage: "forward.end")
+                    .foregroundStyle(.orange)
+                Button("Вернуть «\(p.name)»") { battery.resumeSkippedPeriod() }.controlSize(.small)
+            }
+        }
+        if let next = LimitPeriod.nextChange(battery.file.periods, after: max(Date(), battery.file.periodSkip?.until ?? .distantPast)) {
             Text(next.period.map { "\(Self.when(next.date).capitalizedFirst) включится «\($0.name)» — лимит \($0.limit)%" }
                  ?? "\(Self.when(next.date).capitalizedFirst) вернётся \(main)").foregroundStyle(.secondary)
         } else if battery.file.periods.isEmpty {
@@ -472,6 +494,7 @@ private struct PeriodRow: View {
 /// today is highlighted and carries a "now" line.
 private struct WeekCalendar: View {
     let periods: [LimitPeriod]
+    let skip: PeriodSkip?
     let tasks: [ScheduledTask]
     let baseLimit: Int?
     let color: (LimitPeriod) -> Color
@@ -507,7 +530,7 @@ private struct WeekCalendar: View {
                 .frame(width: axis - 6, height: height, alignment: .topTrailing)
                 .padding(.trailing, 6)
                 ForEach(days, id: \.self) { day in
-                    DayColumn(day: day, isToday: day == today, periods: periods, tasks: tasks, baseLimit: baseLimit, color: color)
+                    DayColumn(day: day, isToday: day == today, periods: periods, skip: skip, tasks: tasks, baseLimit: baseLimit, color: color)
                         .frame(maxWidth: .infinity).frame(height: height).padding(.horizontal, 3)
                 }
             }
@@ -532,6 +555,7 @@ private struct DayColumn: View {
     let day: Date
     let isToday: Bool
     let periods: [LimitPeriod]
+    let skip: PeriodSkip?
     let tasks: [ScheduledTask]
     let baseLimit: Int?
     let color: (LimitPeriod) -> Color
@@ -540,7 +564,13 @@ private struct DayColumn: View {
 
     var body: some View {
         let weekday = Calendar.current.component(.weekday, from: day)
-        let slots = (0..<96).map { LimitPeriod.active(periods, at: day.addingTimeInterval(Double($0) * 900)) } // 15-minute steps
+        let skipped = skip.flatMap { s in periods.first { $0.id == s.id }.map { p in
+            (id: s.id, from: s.until.addingTimeInterval(-Double(p.start == p.end ? 1440 : (p.end - p.start + 1440) % 1440) * 60), until: s.until) } }
+        let slots = (0..<96).map { i -> LimitPeriod? in // 15-minute steps; the skipped occurrence shows the main limit
+            let date = day.addingTimeInterval(Double(i) * 900)
+            let skipNow = skipped.map { date >= $0.from && date < $0.until } ?? false
+            return LimitPeriod.active(skipNow ? periods.filter { $0.id != skipped?.id } : periods, at: date)
+        }
         let dayTasks = tasks.filter { $0.enabled && $0.weekdays.contains(weekday) }
         GeometryReader { g in
             ZStack(alignment: .topLeading) {
@@ -626,5 +656,24 @@ struct AppearanceView: View {
                 .pickerStyle(.segmented).frame(maxWidth: 320)
             Text("Положение окна запоминается автоматически.").font(.caption).foregroundStyle(.secondary)
         }
+    }
+}
+
+/// The one question asked when the main limit changes while a schedule period is in force
+/// (window and menu bar alike): change the period, skip it until it ends, or touch only the main limit.
+@MainActor enum LimitPrompt {
+    static func change(_ battery: BatteryController, limit: Int? = nil, enabled: Bool? = nil) {
+        guard let question = battery.limitQuestion(limit: enabled == false ? nil : limit) else {
+            return battery.changeMain(limit: limit, enabled: enabled, how: .mainOnly)
+        }
+        let alert = NSAlert()
+        alert.messageText = question.title
+        alert.informativeText = "Основной лимит действует в часы без расписания. Как поступить с текущим периодом?"
+        question.choices.forEach { alert.addButton(withTitle: $0.0) }
+        alert.addButton(withTitle: "Отмена")
+        NSApp.activate(ignoringOtherApps: true)
+        let index = alert.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+        guard question.choices.indices.contains(index) else { return }
+        battery.changeMain(limit: limit, enabled: enabled, how: question.choices[index].1)
     }
 }

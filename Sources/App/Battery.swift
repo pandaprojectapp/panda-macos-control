@@ -61,6 +61,7 @@ struct BatteryFile: Codable, Equatable {
     var includeBackground = false
     var tasks: [ScheduledTask] = []
     var periods: [LimitPeriod] = []
+    var periodSkip: PeriodSkip?
     var history: [TaskRun] = []
     var runMissedTasks = false
     var lastScheduleCheck: Date?
@@ -77,7 +78,7 @@ struct BatteryFile: Codable, Equatable {
         sleepResumeLevel = v(.sleepResumeLevel, d.sleepResumeLevel); sleepResumeOnUnplug = v(.sleepResumeOnUnplug, d.sleepResumeOnUnplug)
         allowDisplaySleep = v(.allowDisplaySleep, d.allowDisplaySleep); lockOnLidClose = v(.lockOnLidClose, d.lockOnLidClose)
         muteWhenDisplayOff = v(.muteWhenDisplayOff, d.muteWhenDisplayOff); highEnergyThreshold = v(.highEnergyThreshold, d.highEnergyThreshold)
-        includeBackground = v(.includeBackground, d.includeBackground); tasks = v(.tasks, d.tasks); periods = v(.periods, d.periods); history = v(.history, d.history)
+        includeBackground = v(.includeBackground, d.includeBackground); tasks = v(.tasks, d.tasks); periods = v(.periods, d.periods); periodSkip = v(.periodSkip, d.periodSkip); history = v(.history, d.history)
         runMissedTasks = v(.runMissedTasks, d.runMissedTasks); lastScheduleCheck = v(.lastScheduleCheck, d.lastScheduleCheck)
         appearance = v(.appearance, d.appearance)
     }
@@ -188,7 +189,8 @@ enum Helper {
             samples.append(BatterySample(date: Date(), level: b.level, temperature: b.temperature, watts: b.batteryWatts))
             if samples.count > 2880 { samples.removeFirst(samples.count - 2880) }
         }
-        let period = LimitPeriod.active(file.periods, at: Date())
+        if let skip = file.periodSkip, skip.until <= Date() { file.periodSkip = nil }
+        let period = LimitPeriod.active(file.periods.filter { $0.id != file.periodSkip?.id }, at: Date())
         if period != activePeriod {
             if let period { log("Период «\(period.name)»", "лимит \(period.limit)%") }
             else if let activePeriod { log("Период «\(activePeriod.name)» закончился", file.charge.enabled ? "лимит \(file.charge.limit)%" : "без лимита") }
@@ -343,9 +345,49 @@ enum Helper {
 
     // MARK: Schedule
 
-    func perform(_ action: TaskAction) -> String {
+    /// What to do with a running schedule period when the main limit is changed by hand.
+    enum LimitChoice { case editPeriod, skipPeriod, mainOnly }
+
+    /// Changes the main limit and/or switches management; while a period is in force `how` decides its fate.
+    /// `limit` nil keeps the value, `enabled` nil keeps the switch.
+    func changeMain(limit: Int? = nil, enabled: Bool? = nil, how: LimitChoice) {
+        let n = limit.map { min(100, max(20, $0)) }
+        if how == .editPeriod, let p = activePeriod, let n, let i = file.periods.firstIndex(where: { $0.id == p.id }) {
+            file.periods[i].limit = n
+            log("Период «\(p.name)»", "лимит изменён на \(n)%")
+            return soon()
+        }
+        if let n { file.charge.limit = n }
+        if let enabled { file.charge.enabled = enabled }
+        if how == .skipPeriod, let p = activePeriod, let until = p.occurrenceEnd(after: Date()) {
+            if n != nil { file.charge.enabled = true } // "set N% now" means the main limit must work now
+            file.periodSkip = PeriodSkip(id: p.id, until: until)
+            log("Период «\(p.name)» пропущен", "до " + until.formatted(date: .omitted, time: .shortened))
+        }
+        soon()
+    }
+
+    /// The question shown when the main limit changes during a period: title and the three answers.
+    func limitQuestion(limit: Int?) -> (title: String, choices: [(String, LimitChoice)])? {
+        guard let p = activePeriod else { return nil }
+        let end = p.occurrenceEnd(after: Date())?.formatted(date: .omitted, time: .shortened) ?? "конца периода"
+        let title = "Сейчас действует расписание «\(p.name)» — \(p.limit)% (до \(end))"
+        guard let n = limit else {
+            return (title, [("Выключить лимит сейчас, «\(p.name)» пропустить до \(end)", .skipPeriod),
+                            ("Выключить только основной лимит, «\(p.name)» продолжит работу", .mainOnly)])
+        }
+        return (title, [("Изменить «\(p.name)» на \(n)%", .editPeriod),
+                        ("Включить \(n)% сейчас, «\(p.name)» пропустить до \(end)", .skipPeriod),
+                        ("Только основной лимит \(n)% — он заработает в \(end)", .mainOnly)])
+    }
+
+    func resumeSkippedPeriod() { file.periodSkip = nil; soon() }
+
+    /// `byHand`: a command from the user (menu, Shortcuts, Terminal) overrides a running period until it ends;
+    /// a scheduled action only changes the main limit and leaves the periods alone.
+    func perform(_ action: TaskAction, byHand: Bool = true) -> String {
         switch action {
-        case .setLimit(let n): file.charge.limit = min(100, max(20, n)); file.charge.enabled = true; setMode(.normal)
+        case .setLimit(let n): changeMain(limit: n, enabled: true, how: byHand ? .skipPeriod : .mainOnly); setMode(.normal)
         case .fullCharge: setMode(.fullCharge)
         case .pause: setMode(.pause)
         case .resume: setMode(.normal)
@@ -371,7 +413,7 @@ enum Helper {
                 cursor = next
             }
             guard let due else { continue }
-            if now.timeIntervalSince(due) <= 180 || file.runMissedTasks { log(task.action.title, perform(task.action)) }
+            if now.timeIntervalSince(due) <= 180 || file.runMissedTasks { log(task.action.title, perform(task.action, byHand: false)) }
             else { log(task.action.title, "пропущено") }
         }
     }

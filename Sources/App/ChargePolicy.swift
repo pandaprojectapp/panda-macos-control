@@ -83,6 +83,11 @@ struct LimitPeriod: Codable, Identifiable, Hashable {
         return minute < end && weekdays.contains(day == 1 ? 7 : day - 1)
     }
 
+    /// When the occurrence running at `date` ends (the next time the clock reaches `end`).
+    func occurrenceEnd(after date: Date, calendar: Calendar = .current) -> Date? {
+        calendar.nextDate(after: date, matching: DateComponents(hour: end / 60, minute: end % 60), matchingPolicy: .nextTime)
+    }
+
     /// The first enabled window in the list wins when several overlap.
     static func active(_ periods: [LimitPeriod], at date: Date, calendar: Calendar = .current) -> LimitPeriod? {
         periods.first { $0.contains(date, calendar: calendar) }
@@ -104,4 +109,10 @@ struct LimitPeriod: Codable, Identifiable, Hashable {
         }
         return nil
     }
+}
+
+/// One running period switched off by hand until its end, after which the schedule continues as usual.
+struct PeriodSkip: Codable, Equatable {
+    var id: UUID
+    var until: Date
 }
