@@ -38,6 +38,7 @@
 - Обороты каждого вентилятора: фактические, заданные контроллером, минимум и максимум.
 - Температурные датчики (CPU, GPU, корпус) с цветовой индикацией и сортировкой.
 - **Профили без ограничений:** режим «Авто» — задаёте диапазон температур «от / до», и вентиляторы плавно разгоняются от минимума до максимума; режим «Ручная кривая» — свои обороты.
+- **Адаптивная кривая:** пока профиль выключен, Panda запоминает, как сама macOS крутит вентиляторы при каждой температуре. Ниже «от» профиль повторяет родную кривую macOS, а выше плавно продолжает её до максимума — меняется только нужный участок. В редакторе профиля виден график обеих кривых.
 - Каждый вентилятор работает в своих аппаратных пределах.
 - Защита: если датчик пропал, температура вышла за 85 °C или приложение перестало отвечать, вентиляторы через несколько секунд возвращаются под управление macOS.
 
@@ -135,6 +136,7 @@ open PandaMacOSControl.app
 ```bash
 swiftc Tests/charge-policy.swift Sources/App/ChargePolicy.swift -o .build/charge-policy-tests && .build/charge-policy-tests
 swiftc Tests/system-monitor.swift Sources/App/SystemMonitor.swift -o .build/system-monitor-tests && .build/system-monitor-tests
+swiftc Tests/fan-curve.swift Sources/App/FanCurve.swift -o .build/fan-curve-tests && .build/fan-curve-tests
 ```
 
 Иконку можно перерисовать скриптом `swift tools/icon/make-icon.swift` с последующим `iconutil -c icns Resources/AppIcon.iconset -o Resources/AppIcon.icns`.

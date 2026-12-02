@@ -19,15 +19,21 @@ final class AppState: ObservableObject {
         snapshot.fans.map(\.id) == [0, 1] && snapshot.fans.allSatisfy { $0.mode == 0 }
     }
     var fanTargets: [Int: Int]? {
-        guard let preset = presets.first(where: { $0.id == selectedPreset }),
+        guard var preset = presets.first(where: { $0.id == selectedPreset }),
               let sensorID = preset.sensorID ?? selectedSensorID,
               let temperature = snapshot.sensors.first(where: { $0.id == sensorID })?.temperature else { return nil }
-        return FanTargets.rpm(for: preset, temperature: temperature, fans: snapshot.fans)
+        preset.sensorID = sensorID
+        return FanTargets.rpm(for: preset, temperature: temperature, fans: snapshot.fans, native: nativeCurve)
     }
     private let store = PresetStore.local
+    /// macOS's own fan curve, learned while no profile is active; below a profile's "От" fans follow it.
+    private(set) var nativeCurve: NativeCurve
+    private let nativeStore = NativeCurveStore.local
+    private var unsavedSamples = 0
     private var timer: Timer?
 
     init() {
+        nativeCurve = nativeStore.load()
         do {
             presets = try store.load()
             selectedPreset = presets.first?.id
@@ -82,7 +88,19 @@ final class AppState: ObservableObject {
 
     private func targets(for profile: Preset) -> [Int: Int]? {
         guard let key = profile.sensorID, let temp = snapshot.sensors.first(where: { $0.id == key })?.temperature else { return nil }
-        return FanTargets.rpm(for: profile, temperature: temp, fans: snapshot.fans)
+        return FanTargets.rpm(for: profile, temperature: temp, fans: snapshot.fans, native: nativeCurve)
+    }
+
+    func saveNativeCurve() { nativeStore.save(nativeCurve) }
+
+    /// Record what macOS does with the fans right now (both fans automatic, no profile, no recovery running).
+    private func learnNativeCurve() {
+        guard activeProfile == nil, !applying, !restoring, automaticConfirmed else { return }
+        for sensor in snapshot.sensors {
+            for fan in snapshot.fans { if let rpm = fan.target ?? fan.rpm { nativeCurve.learn(sensor: sensor.id, temperature: sensor.temperature, fan: fan.id, rpm: rpm) } }
+        }
+        unsavedSamples += 1
+        if unsavedSamples >= 100 { unsavedSamples = 0; nativeStore.save(nativeCurve) } // a few minutes of samples per write
     }
 
     func applyProfile() {
@@ -166,6 +184,7 @@ final class AppState: ObservableObject {
             guard idleTicks % 3 == 0 else { return }
         }
         refresh()
+        learnNativeCurve()
         guard let active = activeProfile else { return }
         // Renew with the preset's current values so edits to an active profile take effect.
         var current = presets.first { $0.id == active.id && $0.valid } ?? active
@@ -317,6 +336,8 @@ enum DashboardPanel: String, CaseIterable {
         launchedAtLogin = event?.eventID == AEEventID(kAEOpenApplication)
             && event?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem)
     }
+
+    func applicationWillTerminate(_ notification: Notification) { state.saveNativeCurve() }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let item = NSStatusBar.system.statusItem(withLength: 59)

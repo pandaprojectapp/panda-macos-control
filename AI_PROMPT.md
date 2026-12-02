@@ -22,6 +22,7 @@ Sources/App/            приложение (SwiftUI + AppKit)
   PandaFanControl.swift точка входа, AppState (профили, телеметрия, таймер 2 с), значок и меню в строке меню, обработка URL
   DashboardView.swift   окно: шапка с вкладками, раздел «Охлаждение» (профили слева, вентиляторы и датчики справа)
   Presets.swift         модель профиля вентиляторов и проверка значений (Preset.problem)
+  FanCurve.swift        адаптивная кривая: слепок родной кривой macOS (NativeCurve, native-curve.json) и расчёт оборотов (FanCurve.rpm), покрыт тестами
   Telemetry.swift       чтение датчиков и вентиляторов из SMC (одно общее соединение)
   SensorTable.swift     таблица датчиков
   FanTrial.swift        проверка модели и возврат вентиляторов macOS
@@ -56,6 +57,7 @@ helper.plist            описание LaunchDaemon
 open PandaMacOSControl.app
 swiftc Tests/charge-policy.swift Sources/App/ChargePolicy.swift -o .build/charge-policy-tests && .build/charge-policy-tests
 swiftc Tests/system-monitor.swift Sources/App/SystemMonitor.swift -o .build/system-monitor-tests && .build/system-monitor-tests
+swiftc Tests/fan-curve.swift Sources/App/FanCurve.swift -o .build/fan-curve-tests && .build/fan-curve-tests
 ```
 
 Нужны только Xcode Command Line Tools (Swift 5.9+), macOS 13+. Если помощник изменился, его нужно переустановить из приложения: «Батарея и питание → Лимит заряда → Установить помощника».

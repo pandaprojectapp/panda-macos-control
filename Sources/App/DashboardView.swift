@@ -1,4 +1,5 @@
 import SwiftUI
+import Charts
 import ServiceManagement
 
 struct DashboardView: View {
@@ -178,6 +179,7 @@ struct DashboardView: View {
                 if let hint = state.profileHint {
                     Label(hint, systemImage: "exclamationmark.circle.fill").font(.caption).foregroundStyle(.red)
                 }
+                CurvePreview(state: state, preset: binding.wrappedValue)
             }
         }
     }
@@ -219,4 +221,59 @@ struct DashboardView: View {
     private func rpmLabel(_ value: Int?) -> String { value.map { $0.formatted() } ?? "—" }
 
     private func fanName(_ id: Int) -> String { id == 0 ? "Левый вентилятор" : id == 1 ? "Правый вентилятор" : "Вентилятор \(id + 1)" }
+}
+
+/// The left fan's speed against temperature: macOS's learned curve (grey) and what the profile does (colour).
+/// Below "От" the two lines coincide — the profile only changes the part above it.
+private struct CurvePreview: View {
+    @ObservedObject var state: AppState
+    let preset: Preset
+
+    private struct Point: Identifiable { let id: Int; let temperature: Double; let rpm: Int; let series: String }
+
+    private var sensor: String { preset.sensorID ?? state.selectedSensorID ?? "" }
+
+    private var points: [Point] {
+        var profile = preset
+        profile.sensorID = sensor
+        let native = state.nativeCurve
+        var out: [Point] = []
+        for t in stride(from: 30.0, through: 100.0, by: 2.0) {
+            if let n = native.rpm(sensor: sensor, fan: 0, temperature: t) { out.append(Point(id: out.count, temperature: t, rpm: n, series: "macOS")) }
+            if let r = FanTargets.rpm(for: profile, temperature: t, fans: state.snapshot.fans, native: native)?[0] {
+                out.append(Point(id: out.count, temperature: t, rpm: r, series: "Профиль"))
+            }
+        }
+        return out
+    }
+
+    private var caption: String {
+        guard let c = state.nativeCurve.coverage(sensor: sensor) else {
+            return "Panda ещё не видела, как macOS крутит вентиляторы: пока профиль выключен, она запоминает обороты. До этого ниже «От» — минимальные обороты."
+        }
+        return "Ниже «От» вентиляторы крутятся как в macOS. Родная кривая изучена для \(c.lowerBound)–\(c.upperBound) °C и уточняется, пока профиль выключен."
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Chart(points) { p in
+                LineMark(x: .value("°C", p.temperature), y: .value("RPM", p.rpm), series: .value("Кривая", p.series))
+                    .foregroundStyle(by: .value("Кривая", p.series))
+                    .lineStyle(StrokeStyle(lineWidth: p.series == "macOS" ? 1.5 : 2.5, dash: p.series == "macOS" ? [4, 3] : []))
+            }
+            .chartForegroundStyleScale(["macOS": Color.gray, "Профиль": Color.purple])
+            .chartXScale(domain: 30...100)
+            .chartLegend(position: .bottom, spacing: 4)
+            .chartOverlay { proxy in
+                GeometryReader { g in
+                    if let x = proxy.position(forX: preset.minimumTemperature) {
+                        Rectangle().fill(Color.secondary.opacity(0.4)).frame(width: 1, height: proxy.plotAreaSize.height)
+                            .offset(x: x + g[proxy.plotAreaFrame].origin.x)
+                    }
+                }
+            }
+            .frame(height: 120)
+            Text(caption).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
 }
