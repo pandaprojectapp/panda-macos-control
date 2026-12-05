@@ -334,7 +334,7 @@ struct ScheduleView: View {
             Text("Действует \(main)").font(.title3.bold())
         }
         if let id = battery.file.heldPeriod, let p = battery.file.periods.first(where: { $0.id == id }) {
-            Label("Заряд после «\(p.name)» сохраняется: пока подключён адаптер, Panda не разряжает аккумулятор до нового лимита, но и не дозаряжает выше него. Удержание закончится, когда вы отключите адаптер или заряд сам опустится до лимита.", systemImage: "powerplug")
+            Label("Заряд после «\(p.name)» сохраняется: пока подключён адаптер, Panda не разряжает аккумулятор до нового лимита, но и не дозаряжает выше него. Удержание закончится, когда вы отключите адаптер, Mac уйдёт в сон или заряд сам опустится до лимита.", systemImage: "powerplug")
                 .foregroundStyle(.teal).fixedSize(horizontal: false, vertical: true)
         }
         if let skip = battery.file.periodSkip, let p = battery.file.periods.first(where: { $0.id == skip.id }) {

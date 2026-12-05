@@ -152,12 +152,21 @@ enum Helper {
         let center = NSWorkspace.shared.notificationCenter
         center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in Task { @MainActor in self?.screensSlept() } }
         center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in Task { @MainActor in self?.screensWoke() } }
+        // While the Mac sleeps Panda cannot see the adapter being unplugged, so a kept charge ends with the sleep.
+        center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in Task { @MainActor in self?.endKeptChargeAfterSleep() } }
         readLowPower()
         tick()
         // .common: keep ticking (and renewing helper leases) while a menu is open or the window is dragged.
         let t = Timer(timeInterval: 5, repeats: true) { [weak self] _ in Task { @MainActor in self?.tick() } }
         RunLoop.main.add(t, forMode: .common)
         timer = t
+    }
+
+    private func endKeptChargeAfterSleep() {
+        guard file.heldPeriod != nil else { return }
+        file.heldPeriod = nil
+        log("Mac проснулся", "удержание заряда снято — действует расписание")
+        soon()
     }
 
     private func save() {
