@@ -38,6 +38,15 @@ final class AppState: ObservableObject {
             selectedPreset = presets.first?.id
         } catch let e { error = "Не удалось прочитать пресеты: \(e.localizedDescription)" }
         refresh()
+        // Switch the remembered profile back on after a restart; the delay gives the helper time to start at login.
+        if let id = UserDefaults.standard.string(forKey: Self.rememberedKey).flatMap(UUID.init(uuidString:)), presets.contains(where: { $0.id == id }) {
+            selectedPreset = id
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                guard let self, self.activeProfile == nil else { return }
+                self.refresh()
+                self.applyProfile()
+            }
+        }
         // .common: a default-mode timer stops while a menu is open, the fan lease would expire and fans fall back to macOS.
         let t = Timer(timeInterval: 2, repeats: true) { [weak self] _ in Task { @MainActor in self?.tick() } }
         RunLoop.main.add(t, forMode: .common)
@@ -52,7 +61,11 @@ final class AppState: ObservableObject {
     @Published private(set) var applying = false
     /// Background lease renewals every tick; kept out of `applying` so the UI does not flicker.
     private var renewing = false
-    @Published private(set) var activeProfile: Preset?
+    /// Remembered across restarts: a profile the user switched on stays on until they return control to macOS.
+    @Published private(set) var activeProfile: Preset? {
+        didSet { if let activeProfile { UserDefaults.standard.set(activeProfile.id.uuidString, forKey: Self.rememberedKey) } }
+    }
+    private static let rememberedKey = "activeProfileID"
 
     nonisolated static func helperRequest(_ command: String) -> String? {
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
@@ -169,6 +182,12 @@ final class AppState: ObservableObject {
                         self.error = nil
                         self.recoveryMessage = "Активен профиль: \(profile.name)"
                     }
+                } else if renewal, result == "ERR lease-expired" || result == "OK profile", self.automaticConfirmed {
+                    // The lease ran out while the Mac slept (the reply may even predate the sleep) and the helper gave
+                    // the fans to macOS: keep the profile on, it takes them back on the next tick if it is hot enough.
+                    self.handedToMacOS = true
+                    self.error = nil
+                    self.recoveryMessage = self.handoverMessage(profile)
                 } else {
                     self.activeProfile = nil
                     self.handedToMacOS = false
@@ -224,7 +243,7 @@ final class AppState: ObservableObject {
         var current = presets.first { $0.id == active.id && $0.valid } ?? active
         current.sensorID = current.sensorID ?? active.sensorID ?? selectedSensorID
         if current != active { activeProfile = current } // avoid a full window redraw every tick
-        guard let t = temperature(for: current) else { return sendProfile(current, renewal: true) } // no data: the error path handles it
+        guard let t = temperature(for: current) else { return sendProfile(current, renewal: true) }
         let owner = FanCurve.owner(temperature: t, from: current.minimumTemperature, hysteresis: current.hysteresis,
                                    current: handedToMacOS ? .macOS : .profile)
         switch (owner, handedToMacOS) {
@@ -238,6 +257,7 @@ final class AppState: ObservableObject {
     func restoreAutomatic() {
         guard !applying else { return }
         activeProfile = nil
+        UserDefaults.standard.removeObject(forKey: Self.rememberedKey)
         handedToMacOS = false
         guard !restoring else { return }
         restoring = true
