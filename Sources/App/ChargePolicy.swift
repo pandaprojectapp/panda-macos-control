@@ -151,14 +151,16 @@ extension LimitPeriod {
         keepUntilUnplugged = try c.decodeIfPresent(Bool.self, forKey: .keepUntilUnplugged) ?? d.keepUntilUnplugged
     }
 
-    /// The period in force once "keep until unplugged" is applied, and which period is being held.
-    /// `scheduled` is what the clock says, `previous` what ran on the last tick, `held` the period already held.
-    static func applyingHold(scheduled: LimitPeriod?, previous: LimitPeriod?, held: UUID?, periods: [LimitPeriod],
-                             mainLimit: Int, pluggedIn: Bool) -> (period: LimitPeriod?, held: UUID?) {
-        guard pluggedIn else { return (scheduled, nil) }
-        let candidate = held ?? (previous?.keepUntilUnplugged == true && previous?.id != scheduled?.id ? previous?.id : nil)
-        guard let candidate, let p = periods.first(where: { $0.id == candidate && $0.enabled && $0.keepUntilUnplugged }),
-              p.id != scheduled?.id, p.limit > (scheduled?.limit ?? mainLimit) else { return (scheduled, nil) }
-        return (p, p.id)
+    /// "Keep until unplugged": when a period with the option ends on the adapter and the next limit is lower, the
+    /// battery keeps the charge it has (no discharge down to the new limit) until it is unplugged or the charge has
+    /// come down to the new limit by itself. The new limit still applies to charging, so nothing is topped up.
+    /// Returns the id of the period whose charge is kept, or nil.
+    static func keptCharge(previous: LimitPeriod?, scheduled: LimitPeriod?, held: UUID?, periods: [LimitPeriod],
+                           limit: Int, level: Int, pluggedIn: Bool) -> UUID? {
+        guard pluggedIn, level > limit else { return nil }
+        if let held, periods.contains(where: { $0.id == held && $0.enabled && $0.keepUntilUnplugged }) { return held }
+        guard let p = previous, p.keepUntilUnplugged, p.id != scheduled?.id, p.limit > limit,
+              periods.contains(where: { $0.id == p.id && $0.enabled }) else { return nil }
+        return p.id
     }
 }

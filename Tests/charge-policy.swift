@@ -60,18 +60,21 @@ import Foundation
         // Keep until unplugged
         var full = LimitPeriod(name: "Полная", limit: 100, start: 6 * 60, end: 9 * 60); full.keepUntilUnplugged = true
         let job = LimitPeriod(name: "Работа", limit: 60, start: 9 * 60, end: 23 * 60)
-        func hold(_ scheduled: LimitPeriod?, prev: LimitPeriod?, held: UUID? = nil, plugged: Bool = true) -> (period: LimitPeriod?, held: UUID?) {
-            LimitPeriod.applyingHold(scheduled: scheduled, previous: prev, held: held, periods: [full, job], mainLimit: 50, pluggedIn: plugged)
+        func kept(prev: LimitPeriod?, now: LimitPeriod?, held: UUID? = nil, level: Int = 100, plugged: Bool = true, periods: [LimitPeriod]? = nil) -> UUID? {
+            LimitPeriod.keptCharge(previous: prev, scheduled: now, held: held, periods: periods ?? [full, job],
+                                   limit: now?.limit ?? 50, level: level, pluggedIn: plugged)
         }
-        precondition(hold(job, prev: full) == (full, full.id))              // 9:00 on the adapter: stay at 100%
-        precondition(hold(job, prev: full, held: full.id) == (full, full.id)) // still plugged: keep holding
-        precondition(hold(job, prev: full, held: full.id, plugged: false) == (job, nil)) // unplugged: schedule again
-        precondition(hold(job, prev: full, plugged: false) == (job, nil))
-        precondition(hold(nil, prev: full) == (full, full.id))              // main limit lower: hold too
+        precondition(kept(prev: full, now: job) == full.id)                   // 9:00 on the adapter at 100%: keep it
+        precondition(kept(prev: job, now: job, held: full.id) == full.id)    // later ticks: still kept
+        precondition(kept(prev: job, now: job, held: full.id, plugged: false) == nil) // unplugged: over
+        precondition(kept(prev: job, now: job, held: full.id, level: 60) == nil) // down to the new limit: over
+        precondition(kept(prev: full, now: job, level: 55) == nil)            // nothing above the new limit to keep
+        precondition(kept(prev: full, now: nil) == full.id)                   // main limit (50) is lower too
         var low = full; low.limit = 40
-        precondition(LimitPeriod.applyingHold(scheduled: job, previous: low, held: nil, periods: [low, job], mainLimit: 50, pluggedIn: true) == (job, nil)) // next is higher: just charge
-        precondition(hold(full, prev: full, held: full.id) == (full, nil))  // the period itself runs again
-        precondition(hold(full, prev: job) == (full, nil))                   // option off on the previous period
+        precondition(kept(prev: low, now: job, periods: [low, job]) == nil)   // next is higher: just charge
+        precondition(kept(prev: job, now: full) == nil)                       // option off on the previous period
+        var fullOff = full; fullOff.enabled = false
+        precondition(kept(prev: job, now: job, held: full.id, periods: [fullOff, job]) == nil) // period switched off
         let old = try! JSONDecoder().decode(LimitPeriod.self, from: #"{"name":"Старый","limit":55,"start":0,"end":60,"weekdays":[1]}"#.data(using: .utf8)!)
         precondition(old.name == "Старый" && !old.keepUntilUnplugged && old.enabled) // settings from 1.1.0 still load
         s.heatProtection = true; s.maxTemperature = 35

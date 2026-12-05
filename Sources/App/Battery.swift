@@ -122,6 +122,7 @@ enum Helper {
     var effectiveCharge: ChargeSettings {
         var s = file.charge
         if s.enabled, let activePeriod { s.limit = activePeriod.limit }
+        if file.heldPeriod != nil { s.autoDischarge = false } // keeping the charge: no discharge down to the limit
         return s
     }
     /// The limit in force now, nil when charge management is off.
@@ -198,14 +199,17 @@ enum Helper {
         if let skip = file.periodSkip, skip.until <= Date() { file.periodSkip = nil }
         // The scheduler is part of charge management: with management off, periods do nothing.
         let scheduled = file.charge.enabled ? LimitPeriod.active(file.periods.filter { $0.id != file.periodSkip?.id }, at: Date()) : nil
-        let resolved = LimitPeriod.applyingHold(scheduled: scheduled, previous: activePeriod, held: file.heldPeriod,
-                                                periods: file.charge.enabled ? file.periods : [], mainLimit: file.charge.limit, pluggedIn: b.physicallyConnected)
-        if resolved.held != file.heldPeriod {
-            if let id = resolved.held, let p = file.periods.first(where: { $0.id == id }) { log("Период «\(p.name)» продлён", "до отключения адаптера") }
+        let held = file.charge.enabled
+            ? LimitPeriod.keptCharge(previous: activePeriod, scheduled: scheduled, held: file.heldPeriod, periods: file.periods,
+                                     limit: scheduled?.limit ?? file.charge.limit, level: b.level, pluggedIn: b.physicallyConnected)
+            : nil
+        if held != file.heldPeriod {
+            if let id = held, let p = file.periods.first(where: { $0.id == id }) { log("Заряд после «\(p.name)» сохраняется", "до отключения адаптера") }
             else if !b.physicallyConnected { log("Адаптер отключён", "расписание продолжается") }
-            file.heldPeriod = resolved.held
+            else { log("Заряд опустился до лимита", "удержание закончилось") }
+            file.heldPeriod = held
         }
-        let period = resolved.period
+        let period = scheduled
         if period?.id != activePeriod?.id { // log real switches only, not edits of the running period
             if let period { log("Период «\(period.name)»", "лимит \(period.limit)%") }
             else if let activePeriod { log("Период «\(activePeriod.name)» закончился", file.charge.enabled ? "лимит \(file.charge.limit)%" : "управление выключено") }
@@ -376,11 +380,7 @@ enum Helper {
         }
         if let n { file.charge.limit = n }
         if let enabled { file.charge.enabled = enabled }
-        if how == .skipPeriod, let p = activePeriod, file.heldPeriod == p.id { // a held period simply ends
-            if n != nil { file.charge.enabled = true }
-            file.heldPeriod = nil
-            log("Период «\(p.name)»", "удержание отменено")
-        } else if how == .skipPeriod, let p = activePeriod, let until = p.occurrenceEnd(after: Date()) {
+        if how == .skipPeriod, let p = activePeriod, let until = p.occurrenceEnd(after: Date()) {
             if n != nil { file.charge.enabled = true } // "set N% now" means the main limit must work now
             file.periodSkip = PeriodSkip(id: p.id, until: until)
             log("Период «\(p.name)» пропущен", "до " + until.formatted(date: .omitted, time: .shortened))
@@ -391,12 +391,6 @@ enum Helper {
     /// The question shown when the main limit changes during a period: title and the three answers.
     func limitQuestion(limit n: Int) -> (title: String, choices: [(String, LimitChoice)])? {
         guard let p = activePeriod else { return nil }
-        if file.heldPeriod == p.id {
-            return ("«\(p.name)» — \(p.limit)% держится до отключения адаптера", [
-                ("Изменить «\(p.name)» на \(n)%", .editPeriod),
-                ("Включить \(n)% сейчас, удержание отменить", .skipPeriod),
-                ("Только основной лимит \(n)%", .mainOnly)])
-        }
         let end = p.occurrenceEnd(after: Date())?.formatted(date: .omitted, time: .shortened) ?? "конца периода"
         let title = "Сейчас действует расписание «\(p.name)» — \(p.limit)% (до \(end))"
         return (title, [("Изменить «\(p.name)» на \(n)%", .editPeriod),
