@@ -110,7 +110,8 @@ struct BatterySnapshot {
         let stock = stockWatts[model] ?? 30
         // USB-C chargers that only offer 5/9/12 V cannot feed a MacBook: it charges barely or not at all.
         if let voltage, voltage > 0, voltage < 14 {
-            return String(format: "Адаптер выдаёт только %.0f В — для Mac нужно 15–20 В. Зарядка почти не идёт. Нужен адаптер USB-C Power Delivery на %d Вт или больше.", voltage, stock)
+            // Often a capable charger: the fast-charge handshake (Power Delivery) failed, usually because of the cable or port.
+            return String(format: "Mac договорился с адаптером только о %.0f В (нужно 15–20 В), зарядка почти не идёт. Если блок мощный, чаще всего виноват кабель без Power Delivery или порт блока: попробуйте другой кабель USB-C ↔ USB-C, основной порт блока, отключите от блока другие устройства и переподключите. Нужен блок USB-C PD на %d Вт или больше.", voltage, stock)
         }
         if Double(watts) < Double(stock) * 0.6 {
             return "Адаптер на \(watts) Вт слишком слабый (штатный — \(stock) Вт): под нагрузкой Mac будет разряжаться даже на зарядке."
