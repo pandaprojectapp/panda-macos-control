@@ -216,16 +216,17 @@ enum Helper {
             samples.append(BatterySample(date: Date(), level: b.level, temperature: b.temperature, watts: b.batteryWatts))
             if samples.count > 2880 { samples.removeFirst(samples.count - 2880) }
         }
+        let effectivelyPlugged = ChargePolicy.effectivelyPlugged(physicallyConnected: b.physicallyConnected, discharging: discharging)
         if let skip = file.periodSkip, skip.until <= Date() { file.periodSkip = nil }
         // The scheduler is part of charge management: with management off, periods do nothing.
         let scheduled = file.charge.enabled ? LimitPeriod.active(file.periods.filter { $0.id != file.periodSkip?.id }, at: Date()) : nil
         let held = file.charge.enabled
             ? LimitPeriod.keptCharge(previous: activePeriod, scheduled: scheduled, held: file.heldPeriod, periods: file.periods,
-                                     limit: scheduled?.limit ?? file.charge.limit, level: b.level, pluggedIn: b.physicallyConnected)
+                                     limit: scheduled?.limit ?? file.charge.limit, level: b.level, pluggedIn: effectivelyPlugged)
             : nil
         if held != file.heldPeriod {
             if let id = held, let p = file.periods.first(where: { $0.id == id }) { log("Заряд после «\(p.name)» сохраняется", "до отключения адаптера") }
-            else if !b.physicallyConnected { log("Адаптер отключён", "расписание продолжается") }
+            else if !effectivelyPlugged { log("Адаптер отключён", "расписание продолжается") }
             else { log("Заряд опустился до лимита", "удержание закончилось") }
             file.heldPeriod = held
         }
@@ -238,11 +239,11 @@ enum Helper {
         advanceModes(b)
         runSchedule()
         let d = ChargePolicy.decide(effectiveCharge, mode: file.mode, step: file.calibration, pauseLevel: file.pauseLevel,
-                                    level: b.level, controlLevel: b.controlLevel, temperature: b.temperature, pluggedIn: b.physicallyConnected,
+                                    level: b.level, controlLevel: b.controlLevel, temperature: b.temperature, pluggedIn: effectivelyPlugged,
                                     wasPaused: decision?.paused ?? false, wasHeatPaused: decision?.heatPaused ?? false)
         decision = d
-        handleSleep(b)
-        wasPlugged = b.physicallyConnected
+        handleSleep(b, plugged: effectivelyPlugged)
+        wasPlugged = effectivelyPlugged
         sync(d)
     }
 
@@ -277,7 +278,7 @@ enum Helper {
         let currentCaps = capabilities
         let hasHelperAdapter = currentCaps?.adapter == .chie || currentCaps?.adapter == .ch0i
         let explicitDischarge = file.mode == .discharge || file.calibration != nil
-        let wantsDischarge = d.discharge && (chargeControlSupported || explicitDischarge)
+        let wantsDischarge = ChargePolicy.shouldDisableInflow(d, supportsChargeControl: chargeControlSupported, explicitDischarge: explicitDischarge)
         if hasHelperAdapter {
             setInflowDisabled(false)
         } else if currentCaps != nil {
@@ -332,12 +333,13 @@ enum Helper {
                     case .unsupported:
                         break
                     }
-                    let allowInflowDisable = d.discharge && (caps.supportsChargeControl || explicitDischarge)
+                    let allowInflowDisable = ChargePolicy.shouldDisableInflow(d, supportsChargeControl: caps.supportsChargeControl, explicitDischarge: explicitDischarge)
                     if caps.adapter == .chie || caps.adapter == .ch0i {
                         if prevInflowDisabled != allowInflowDisable || (allowInflowDisable && now.timeIntervalSince(lastInflowTime) >= 10) {
                             if Helper.request("INFLOW \(allowInflowDisable ? 0 : 1)") == "OK inflow" {
                                 sentInflow = allowInflowDisable
                             } else if allowInflowDisable {
+                                sentInflow = false
                                 problems.append("разрядка от сети отклонена")
                             }
                         }
@@ -424,10 +426,10 @@ enum Helper {
         soon()
     }
 
-    private func handleSleep(_ b: BatterySnapshot) {
+    private func handleSleep(_ b: BatterySnapshot, plugged: Bool) {
         if file.sleepBlocked {
-            let unplugged = wasPlugged == true && !b.physicallyConnected
-            if (!b.physicallyConnected && b.level <= file.sleepResumeLevel) || (file.sleepResumeOnUnplug && unplugged) {
+            let unplugged = wasPlugged == true && !plugged
+            if (!plugged && b.level <= file.sleepResumeLevel) || (file.sleepResumeOnUnplug && unplugged) {
                 if assertion != 0 { IOPMAssertionRelease(assertion); assertion = 0 }
                 assertionDisplay = nil
                 setSleepBlocked(false); log("Сон", "снова разрешён автоматически"); return

@@ -103,6 +103,28 @@ import Foundation
         precondition(HelperCapabilities.parse("OK fans=1 charge=assertion adapter=chie ftst=0 model=Mac17,2") == nil)
         precondition(HelperCapabilities.parse("ERR request") == nil)
         precondition(HelperCapabilities.parse("OK fans=99 charge=none adapter=none") == nil)
+
+        // CHIE / DisableInflow adapter-inhibit handling
+        precondition(ChargePolicy.effectivelyPlugged(physicallyConnected: false, discharging: true))
+        precondition(!ChargePolicy.effectivelyPlugged(physicallyConnected: false, discharging: false))
+        var d50 = s; d50.limit = 50
+        let chieStillAbove = ChargePolicy.decide(d50, mode: .discharge, step: nil, pauseLevel: nil, level: 61, temperature: 30,
+                                                 pluggedIn: ChargePolicy.effectivelyPlugged(physicallyConnected: false, discharging: true),
+                                                 wasPaused: false, wasHeatPaused: false)
+        precondition(chieStillAbove.discharge)
+        let chieReachedLimit = ChargePolicy.decide(d50, mode: .discharge, step: nil, pauseLevel: nil, level: 50, temperature: 30,
+                                                   pluggedIn: ChargePolicy.effectivelyPlugged(physicallyConnected: false, discharging: true),
+                                                   wasPaused: false, wasHeatPaused: false)
+        precondition(!chieReachedLimit.discharge)
+
+        var autoOnly = d50; autoOnly.autoDischarge = true
+        let autoDecision = ChargePolicy.decide(autoOnly, mode: .normal, step: nil, pauseLevel: nil, level: 61, temperature: 30,
+                                               pluggedIn: true, wasPaused: false, wasHeatPaused: false)
+        precondition(autoDecision.discharge)
+        precondition(!ChargePolicy.shouldDisableInflow(autoDecision, supportsChargeControl: false, explicitDischarge: false))
+        precondition(ChargePolicy.shouldDisableInflow(autoDecision, supportsChargeControl: false, explicitDischarge: true))
+        precondition(ChargePolicy.shouldDisableInflow(autoDecision, supportsChargeControl: true, explicitDischarge: false))
+
         print("Политика зарядки: тесты пройдены")
     }
 }

@@ -109,7 +109,9 @@ struct BatteryDashboard: View {
                     Row(name: "Циклы перезарядки", value: b?.cycles.map(String.init) ?? "—")
                 }
                 Card(title: "Сетевой адаптер", icon: "powerplug.fill", tint: Palette.fans) {
-                    Row(name: "Подключён", value: b.map { $0.physicallyConnected ? "да" : "нет" } ?? "—")
+                    Row(name: "Подключён", value: battery.helperInflowActive
+                        ? "отключён программно (\(battery.capabilities?.adapter.rawValue.uppercased() ?? "SMC"))"
+                        : (b.map { $0.physicallyConnected ? "да" : "нет" } ?? "—"))
                     Row(name: "Мощность", value: b?.adapterWatts.map { "\($0) Вт" } ?? "—")
                     Row(name: "Напряжение", value: b?.adapterVoltage.map { String(format: "%.1f В", $0) } ?? "—")
                     Row(name: "Ток", value: b?.adapterCurrent.map { String(format: "%.2f А", $0) } ?? "—")

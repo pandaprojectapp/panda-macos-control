@@ -60,6 +60,18 @@ enum ChargePolicy {
         return .init(limit: hardware(paused ? limit - sailing : limit),
                      discharge: s.autoDischarge && pluggedIn && level > limit, paused: paused, heatPaused: false)
     }
+
+    /// While Panda intentionally blocks adapter inflow (CHIE/CH0I or DisableInflow), IOKit reports the adapter
+    /// as disconnected even though the cable is still plugged in.
+    static func effectivelyPlugged(physicallyConnected: Bool, discharging: Bool) -> Bool {
+        physicallyConnected || discharging
+    }
+
+    /// Without hardware charge-pause support (e.g. M5 + macOS 27), automatic discharge would micro-cycle the battery;
+    /// allow inflow blocking only for explicit discharge or calibration steps.
+    static func shouldDisableInflow(_ decision: ChargeDecision, supportsChargeControl: Bool, explicitDischarge: Bool) -> Bool {
+        decision.discharge && (supportsChargeControl || explicitDischarge)
+    }
 }
 
 /// A time window with its own charge limit, e.g. "23:00–9:00 → 55%". Outside every window the main limit applies.

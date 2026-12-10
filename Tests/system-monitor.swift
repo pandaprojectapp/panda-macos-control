@@ -71,6 +71,10 @@ import Foundation
         var smcFallbackBattery = BatterySnapshot(level: 50, pluggedIn: false, charging: false)
         smcFallbackBattery.applyBatteryProperties([:], smcTemp: 31.4)
         precondition(smcFallbackBattery.temperature == 31.4)
+
+        var rawConnectedBattery = BatterySnapshot(level: 61, pluggedIn: false, charging: false)
+        rawConnectedBattery.applyBatteryProperties(["AppleRawExternalConnected": true])
+        precondition(rawConnectedBattery.physicallyConnected)
         _ = SystemMonitor.cpuLoad()
         Thread.sleep(forTimeInterval: 0.3)
         if let load = SystemMonitor.cpuLoad() { precondition((0...100).contains(load)) }

@@ -183,7 +183,8 @@ struct BatterySnapshot {
         adapterWatts = adapter?["Watts"] as? Int
         adapterVoltage = (adapter?["AdapterVoltage"] as? Int).map { Double($0) / 1000 }
         adapterCurrent = (adapter?["Current"] as? Int).map { Double($0) / 1000 }
-        physicallyConnected = pluggedIn || (data["ExternalChargeCapable"] as? Bool == true && adapterWatts != nil)
+        let rawExternal = data["AppleRawExternalConnected"] as? Bool == true
+        physicallyConnected = pluggedIn || rawExternal || (data["ExternalChargeCapable"] as? Bool == true && adapterWatts != nil)
         if let voltage = data["Voltage"] as? NSNumber, let amperage = data["InstantAmperage"] as? NSNumber {
             let watts = Double(voltage.int64Value) * Double(amperage.int64Value) / 1_000_000
             if (-250...250).contains(watts) { batteryWatts = watts }
