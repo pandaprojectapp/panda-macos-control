@@ -87,7 +87,14 @@ struct BatteryDashboard: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top, spacing: 12) {
                 Card(title: "Уровень заряда", icon: "battery.100") {
-                    HStack { Spacer(); BatteryRing(level: b?.level, limit: battery.currentLimit, charging: b?.charging == true); Spacer() }
+                    HStack {
+                        Spacer()
+                        BatteryRing(level: b?.level,
+                                    limit: battery.chargeControlSupported ? battery.currentLimit : nil,
+                                    charging: b?.charging == true,
+                                    limitSubtitle: (battery.helperReady && !battery.chargeControlSupported) ? "лимит в macOS" : nil)
+                        Spacer()
+                    }
                     Text(battery.stateTitle).font(.callout.weight(.semibold)).frame(maxWidth: .infinity)
                     Row(name: "Контроль заряда", value: chargeBackendSummary)
                     Row(name: "Заряд по данным контроллера", value: b?.rawLevel.map { "\($0)%" } ?? "—")
@@ -137,7 +144,9 @@ struct BatteryDashboard: View {
                     AreaMark(x: .value("Время", $0.date), y: .value("%", $0.level)).interpolationMethod(.catmullRom)
                         .foregroundStyle(LinearGradient(colors: [.mint.opacity(0.6), .mint.opacity(0.05)], startPoint: .top, endPoint: .bottom))
                     LineMark(x: .value("Время", $0.date), y: .value("%", $0.level)).interpolationMethod(.catmullRom).foregroundStyle(Palette.battery)
-                    RuleMark(y: .value("Лимит", battery.currentLimit ?? 100)).foregroundStyle(.orange).lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                    if battery.chargeControlSupported {
+                        RuleMark(y: .value("Лимит", battery.currentLimit ?? 100)).foregroundStyle(.orange).lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                    }
                 }
                 .chartYScale(domain: 0...100).frame(height: 120)
                 .overlay { if battery.samples.count < 2 { Text("График появится через минуту").font(.caption).foregroundStyle(.secondary) } }
@@ -160,7 +169,6 @@ struct BatteryDashboard: View {
         case .bclm: return battery.smcLimit.map { "BCLM: \($0)%" } ?? "—"
         case .chte: return battery.decision?.paused == true ? "CHTE: пауза" : "CHTE: разрешено"
         case .ch0b: return battery.decision?.paused == true ? "CH0B: пауза" : "CH0B: разрешено"
-        case .assertion: return battery.decision?.paused == true ? "macOS: пауза" : "macOS: разрешено"
         case .unsupported: return "Через настройки macOS"
         case nil: return battery.smcLimit.map { "\($0)%" } ?? "—"
         }
@@ -181,16 +189,19 @@ struct ChargingSettingsView: View {
     }
 
     var body: some View {
+        let chargeUnsupported = battery.helperReady && !battery.chargeControlSupported
         VStack(alignment: .leading, spacing: 14) {
           Card(title: "Лимит заряда", icon: "battery.75") {
             Toggle("Управлять зарядкой", isOn: Binding(get: { battery.file.charge.enabled }, set: { battery.changeMain(enabled: $0, how: .mainOnly) }))
                 .toggleStyle(.switch)
-            if battery.helperReady, battery.capabilities?.charge == .unsupported {
+            if chargeUnsupported {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "info.circle.fill").foregroundStyle(.orange)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("На этой модели Mac и версии macOS Apple убрала SMC-ключи ограничения заряда (BCLM, CHTE, CH0B). Используйте встроенный лимит в «Системных настройках → Аккумулятор». Разрядка от сети (через SMC), сон и энергосбережение продолжают работать.")
+                        Text("На этой модели Mac и версии macOS Apple убрала SMC-ключи ограничения заряда (BCLM, CHTE, CH0B) и перенесла жёсткий лимит в «Системные настройки → Аккумулятор». Разрядка от сети через SMC (\(battery.adapterControlSupported ? (battery.capabilities?.adapter.rawValue.uppercased() ?? "SMC") : "при наличии")), калибровка, запрет сна, энергосбережение и вентиляторы продолжают работать.")
                             .font(.caption).fixedSize(horizontal: false, vertical: true)
+                        Link("Открыть «Системные настройки → Аккумулятор»", destination: URL(string: "x-apple.systempreferences:com.apple.Battery-Settings.extension")!)
+                            .font(.caption)
                     }
                 }
                 .padding(8)
@@ -211,18 +222,22 @@ struct ChargingSettingsView: View {
                 Stepper("", onIncrement: { request(limit: min(100, shown + 1)) },
                         onDecrement: { request(limit: max(20, shown - 1)) }).labelsHidden().help("Точнее на 1%")
             }
-            Text(battery.capabilities?.charge == .bclm
+            Text(chargeUnsupported
+                 ? "Задаёт целевой уровень для кнопки «Разрядить до лимита» и калибровки. Верхний лимит зарядки на этом Mac настраивается в «Системных настройках → Аккумулятор»."
+                 : battery.capabilities?.charge == .bclm
                  ? "Лимит хранится в контроллере SMC, поэтому действует, даже когда Mac спит, выключен или Panda закрыта."
                  : "На Apple Silicon лимит и паузу зарядки поддерживает системный помощник, пока Mac включён и приложение запущено.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 4) {
-                Text("Совет: выключите «Оптимизированную зарядку», иначе macOS будет вмешиваться в лимит.").font(.caption).foregroundStyle(.secondary)
-                Link("Открыть настройки аккумулятора", destination: URL(string: "x-apple.systempreferences:com.apple.Battery-Settings.extension")!).font(.caption)
+            if !chargeUnsupported {
+                HStack(spacing: 4) {
+                    Text("Совет: выключите «Оптимизированную зарядку», иначе macOS будет вмешиваться в лимит.").font(.caption).foregroundStyle(.secondary)
+                    Link("Открыть настройки аккумулятора", destination: URL(string: "x-apple.systempreferences:com.apple.Battery-Settings.extension")!).font(.caption)
+                }
             }
             HStack {
-                Button("Полная зарядка") { battery.setMode(.fullCharge) }.disabled(battery.file.mode == .fullCharge)
-                Button("Приостановить зарядку") { battery.setMode(.pause) }.disabled(battery.file.mode == .pause)
-                Button("Разрядить до лимита") { battery.setMode(.discharge) }.disabled(battery.file.mode == .discharge)
+                Button("Полная зарядка") { battery.setMode(.fullCharge) }.disabled(battery.file.mode == .fullCharge || chargeUnsupported)
+                Button("Приостановить зарядку") { battery.setMode(.pause) }.disabled(battery.file.mode == .pause || chargeUnsupported)
+                Button("Разрядить до лимита") { battery.setMode(.discharge) }.disabled(battery.file.mode == .discharge || (chargeUnsupported && !battery.adapterControlSupported))
                 Button("Обычный режим") { battery.setMode(.normal) }.disabled(battery.file.mode == .normal)
             }
             .buttonStyle(.bordered)
@@ -233,14 +248,19 @@ struct ChargingSettingsView: View {
           }
           Card(title: "Бережная зарядка", icon: "sparkles", tint: Palette.fans) {
             Toggle("Автоматическая разрядка до лимита при подключённом адаптере", isOn: $battery.file.charge.autoDischarge)
-            Text(battery.capabilities?.adapter == .chie || battery.capabilities?.adapter == .ch0i
+                .disabled(chargeUnsupported)
+            Text(chargeUnsupported
+                 ? "Авторазрядка, парусный режим и защита от перегрева требуют аппаратной паузы зарядки в SMC и отключены на этом Mac, чтобы не вызывать лишние циклы."
+                 : battery.capabilities?.adapter == .chie || battery.capabilities?.adapter == .ch0i
                  ? "Помощник отключает приток от адаптера через SMC (\(battery.capabilities?.adapter.rawValue.uppercased() ?? "SMC")). Если приложение закроется или заряд упадёт до 15%, питание от сети вернётся автоматически."
                  : "Mac работает от аккумулятора, не отключая адаптер. Если Panda закроется, macOS сама вернёт питание от сети.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Stepper("Парусный режим: \(battery.file.charge.sailing)% — не подзаряжать, пока заряд не опустится на столько ниже лимита", value: $battery.file.charge.sailing, in: 0...15)
+                .disabled(chargeUnsupported)
             Toggle("Защита от перегрева", isOn: $battery.file.charge.heatProtection)
+                .disabled(chargeUnsupported)
             Stepper("Останавливать зарядку выше \(Int(battery.file.charge.maxTemperature)) °C", value: $battery.file.charge.maxTemperature, in: 25...50, step: 1)
-                .disabled(!battery.file.charge.heatProtection)
+                .disabled(chargeUnsupported || !battery.file.charge.heatProtection)
           }
           Card(title: "Калибровка", icon: "arrow.triangle.2.circlepath", tint: Palette.system) {
             HStack(spacing: 8) {

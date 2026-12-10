@@ -96,8 +96,11 @@ import Foundation
 
         let caps1 = HelperCapabilities.parse("OK fans=1 charge=none adapter=chie ftst=0 model=Mac17,2\n")
         precondition(caps1 == HelperCapabilities(fans: 1, charge: .unsupported, adapter: .chie, ftst: false, model: "Mac17,2"))
+        precondition(caps1?.supportsChargeControl == false && caps1?.supportsAdapterControl == true)
         let caps2 = HelperCapabilities.parse("OK fans=2 charge=chte adapter=chie ftst=1 model=Mac16,6")
         precondition(caps2 == HelperCapabilities(fans: 2, charge: .chte, adapter: .chie, ftst: true, model: "Mac16,6"))
+        precondition(caps2?.supportsChargeControl == true && caps2?.supportsAdapterControl == true)
+        precondition(HelperCapabilities.parse("OK fans=1 charge=assertion adapter=chie ftst=0 model=Mac17,2") == nil)
         precondition(HelperCapabilities.parse("ERR request") == nil)
         precondition(HelperCapabilities.parse("OK fans=99 charge=none adapter=none") == nil)
         print("Политика зарядки: тесты пройдены")

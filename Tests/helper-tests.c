@@ -26,7 +26,7 @@ int main(void) {
     assert(!panda_parse_rpm_list("\n", 1, &count, rpms));
     assert(!panda_parse_rpm_list("3000", 1, &count, rpms));
 
-    // Command parser (v7)
+    // Command parser (v8)
     PandaParsedCmd cmd;
     assert(panda_parse_command("PING\n", 1, &cmd) && cmd.type == PANDA_CMD_PING);
     assert(panda_parse_command("CAPS\n", 1, &cmd) && cmd.type == PANDA_CMD_CAPS);

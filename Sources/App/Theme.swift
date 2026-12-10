@@ -150,6 +150,7 @@ struct BatteryRing: View {
     let level: Int?
     let limit: Int?
     let charging: Bool
+    var limitSubtitle: String? = nil
     var body: some View {
         ZStack {
             Circle().stroke(Color.primary.opacity(0.08), lineWidth: 14)
@@ -164,7 +165,7 @@ struct BatteryRing: View {
             VStack(spacing: 0) {
                 if charging { Image(systemName: "bolt.fill").foregroundStyle(.yellow) }
                 Text(level.map { "\($0)%" } ?? "—").font(.system(size: 30, weight: .bold, design: .rounded)).monospacedDigit()
-                Text(limit.map { "лимит \($0)%" } ?? "лимит выкл.").font(.caption).foregroundStyle(.secondary)
+                Text(limitSubtitle ?? limit.map { "лимит \($0)%" } ?? "лимит выкл.").font(.caption).foregroundStyle(.secondary)
             }
         }
         .frame(width: 124, height: 124)

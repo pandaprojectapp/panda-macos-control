@@ -33,11 +33,35 @@ import Foundation
         var armBattery = BatterySnapshot(level: 40, pluggedIn: false, charging: false)
         armBattery.applyBatteryProperties(
             ["CycleCount": 87, "BatteryData": ["DesignCapacity": 6249, "AppleRawMaxCapacity": 6296, "AppleRawCurrentCapacity": 2410]],
-            packData: ["Temperature": 3229]
+            packData: ["Temperature": 3229, "PermanentFailureStatus": 0]
         )
         precondition(armBattery.cycles == 87 && armBattery.designCapacity == 6249 && armBattery.fullCapacity == 6296)
         precondition(armBattery.rawLevel == 38)
         precondition(armBattery.temperature.map { abs($0 - 32.29) < 0.01 } == true)
+        precondition(armBattery.condition == "Нормальное")
+
+        var degradedBattery = BatterySnapshot(level: 50, pluggedIn: false, charging: false)
+        degradedBattery.applyBatteryProperties(
+            ["BatteryData": ["DesignCapacity": 6249, "AppleRawMaxCapacity": 4500]],
+            packData: ["PermanentFailureStatus": 0]
+        )
+        precondition(degradedBattery.healthPercent == 72)
+        precondition(degradedBattery.condition == "Требует обслуживания")
+
+        var failedBattery = BatterySnapshot(level: 50, pluggedIn: false, charging: false)
+        failedBattery.applyBatteryProperties(
+            ["BatteryData": ["DesignCapacity": 6249, "AppleRawMaxCapacity": 6249]],
+            packData: ["PermanentFailureStatus": 1]
+        )
+        precondition(failedBattery.condition == "Требует обслуживания")
+
+        var presetConditionBattery = BatterySnapshot(level: 50, pluggedIn: false, charging: false)
+        presetConditionBattery.condition = "Удовлетворительное"
+        presetConditionBattery.applyBatteryProperties(
+            ["BatteryData": ["DesignCapacity": 6249, "AppleRawMaxCapacity": 6249]],
+            packData: ["PermanentFailureStatus": 0]
+        )
+        precondition(presetConditionBattery.condition == "Удовлетворительное")
 
         var intelBattery = BatterySnapshot(level: 50, pluggedIn: true, charging: true)
         intelBattery.applyBatteryProperties(["Temperature": 3054, "DesignCapacity": 8790, "AppleRawMaxCapacity": 8000, "AppleRawCurrentCapacity": 4000])

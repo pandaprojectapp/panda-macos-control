@@ -89,7 +89,7 @@ struct BatteryFile: Codable, Equatable {
 struct BatterySample: Identifiable { var id: Date { date }; let date: Date; let level: Int; let temperature: Double?; let watts: Double? }
 
 enum Helper {
-    static let version = "OK PandaFanControlHelper/7"
+    static let version = "OK PandaFanControlHelper/8"
     static func request(_ command: String) -> String? { AppState.helperRequest(command) }
     /// Supports Apple Silicon (M1–M5+) and verified Intel MacBookPro16,1.
     static let supported: Bool = {
@@ -116,6 +116,8 @@ enum Helper {
     @Published private(set) var helperInflowActive = false
     /// Fan, charge, sleep and low-power control need the helper: locked when it is missing, outdated or unsupported here.
     var helperMissing: Bool { !Helper.supported || (helperChecked && !helperReady) }
+    var chargeControlSupported: Bool { capabilities?.supportsChargeControl ?? true }
+    var adapterControlSupported: Bool { capabilities?.supportsAdapterControl ?? false }
     @Published private(set) var message: String?
     @Published private(set) var samples: [BatterySample] = []
     @Published private(set) var lowPowerBattery: Bool?
@@ -195,12 +197,12 @@ enum Helper {
         guard let battery else { return "Нет данных" }
         if let step = file.calibration { return "Калибровка: \(step.title)" }
         if discharging { return "Разрядка" }
-        if decision?.heatPaused == true { return "Пауза из-за температуры" }
+        if chargeControlSupported && decision?.heatPaused == true { return "Пауза из-за температуры" }
         if battery.charging == true { return "Зарядка" }
-        if battery.pluggedIn, decision?.paused != true, file.mode != .pause, (battery.batteryWatts ?? 0) < -1 {
+        if battery.pluggedIn, (!chargeControlSupported || (decision?.paused != true && file.mode != .pause)), (battery.batteryWatts ?? 0) < -1 {
             return "Адаптер \(battery.adapterWatts.map { "\($0) Вт " } ?? "")не покрывает потребление — аккумулятор расходуется"
         }
-        if battery.pluggedIn { return decision?.paused == true || file.mode == .pause ? "Зарядка приостановлена" : "Питание от сети" }
+        if battery.pluggedIn { return (chargeControlSupported && (decision?.paused == true || file.mode == .pause)) ? "Зарядка приостановлена" : "Питание от сети" }
         return "Работа от аккумулятора"
     }
 
@@ -274,10 +276,12 @@ enum Helper {
     private func sync(_ d: ChargeDecision) {
         let currentCaps = capabilities
         let hasHelperAdapter = currentCaps?.adapter == .chie || currentCaps?.adapter == .ch0i
+        let explicitDischarge = file.mode == .discharge || file.calibration != nil
+        let wantsDischarge = d.discharge && (chargeControlSupported || explicitDischarge)
         if hasHelperAdapter {
             setInflowDisabled(false)
         } else if currentCaps != nil {
-            setInflowDisabled(d.discharge)
+            setInflowDisabled(wantsDischarge)
         }
 
         let limit = smcLimit
@@ -289,12 +293,12 @@ enum Helper {
             guard let caps = currentCaps else { return helperReady }
             switch caps.charge {
             case .bclm: return limit != d.limit
-            case .chte, .ch0b, .assertion:
+            case .chte, .ch0b:
                 return prevChargePaused != d.paused || (d.paused && now.timeIntervalSince(lastChargeSync) >= 20)
             case .unsupported: return false
             }
         }()
-        let inflowNeedSync = hasHelperAdapter && (prevInflowDisabled != d.discharge || (d.discharge && now.timeIntervalSince(lastInflowSync) >= 10))
+        let inflowNeedSync = hasHelperAdapter && (prevInflowDisabled != wantsDischarge || (wantsDischarge && now.timeIntervalSince(lastInflowSync) >= 10))
         let needed = (helperReady && currentCaps == nil) || chargeNeedSync || inflowNeedSync || blockSleep || now.timeIntervalSince(lastHelperCheck) >= 60
         guard Helper.supported, needed, !busy else { return }
 
@@ -317,7 +321,7 @@ enum Helper {
                     switch caps.charge {
                     case .bclm:
                         if limit != d.limit, Helper.request("LIMIT \(d.limit)") != "OK limit" { problems.append("лимит не записан") }
-                    case .chte, .ch0b, .assertion:
+                    case .chte, .ch0b:
                         if prevChargePaused != d.paused || (d.paused && now.timeIntervalSince(lastChargeTime) >= 20) {
                             if Helper.request("CHARGE \(d.paused ? 0 : 1)") == "OK charge" {
                                 sentCharge = d.paused
@@ -328,11 +332,12 @@ enum Helper {
                     case .unsupported:
                         break
                     }
+                    let allowInflowDisable = d.discharge && (caps.supportsChargeControl || explicitDischarge)
                     if caps.adapter == .chie || caps.adapter == .ch0i {
-                        if prevInflowDisabled != d.discharge || (d.discharge && now.timeIntervalSince(lastInflowTime) >= 10) {
-                            if Helper.request("INFLOW \(d.discharge ? 0 : 1)") == "OK inflow" {
-                                sentInflow = d.discharge
-                            } else if d.discharge {
+                        if prevInflowDisabled != allowInflowDisable || (allowInflowDisable && now.timeIntervalSince(lastInflowTime) >= 10) {
+                            if Helper.request("INFLOW \(allowInflowDisable ? 0 : 1)") == "OK inflow" {
+                                sentInflow = allowInflowDisable
+                            } else if allowInflowDisable {
                                 problems.append("разрядка от сети отклонена")
                             }
                         }
@@ -347,6 +352,10 @@ enum Helper {
                 self.helperChecked = true
                 if ready {
                     self.capabilities = caps
+                    if let caps, !caps.supportsChargeControl, self.file.mode == .pause || self.file.mode == .fullCharge {
+                        self.file.mode = .normal
+                        self.file.pauseLevel = nil
+                    }
                     if let sentCharge {
                         self.lastSentChargePaused = sentCharge
                         self.lastChargeSync = Date()
@@ -393,6 +402,13 @@ enum Helper {
     // MARK: Actions
 
     func setMode(_ mode: ChargeMode) {
+        if helperReady && !chargeControlSupported && (mode == .pause || mode == .fullCharge) {
+            message = "Пауза и лимит зарядки на этом Mac управляются через «Системные настройки → Аккумулятор»."
+            return
+        }
+        if helperReady && !chargeControlSupported && !adapterControlSupported && mode == .discharge {
+            return
+        }
         file.calibration = nil
         file.pauseLevel = mode == .pause ? battery?.controlLevel : nil
         file.mode = mode
@@ -504,8 +520,12 @@ enum Helper {
     func perform(_ action: TaskAction, byHand: Bool = true) -> String {
         switch action {
         case .setLimit(let n): changeMain(limit: n, enabled: true, how: byHand ? .skipPeriod : .mainOnly); setMode(.normal)
-        case .fullCharge: setMode(.fullCharge)
-        case .pause: setMode(.pause)
+        case .fullCharge:
+            if helperReady && !chargeControlSupported { return "недоступно на этом Mac" }
+            setMode(.fullCharge)
+        case .pause:
+            if helperReady && !chargeControlSupported { return "недоступно на этом Mac" }
+            setMode(.pause)
         case .resume: setMode(.normal)
         case .discharge: setMode(.discharge)
         case .calibrate: startCalibration()

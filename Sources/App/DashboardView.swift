@@ -222,14 +222,16 @@ struct DashboardView: View {
             return sysctlbyname(name, &raw, &size, nil, 0) == 0 ? String(cString: raw) : ""
         }
         let model = sysctlText("hw.model")
-        let platformName: String? = {
-            let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
-            guard service != 0 else { return nil }
-            defer { IOObjectRelease(service) }
-            guard let data = IORegistryEntryCreateCFProperty(service, "product-name" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Data else { return nil }
-            let s = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .controlCharacters.union(.whitespacesAndNewlines))
-            return s.isEmpty ? nil : s
-        }()
+        func readProductName(entry: io_registry_entry_t) -> String? {
+            guard entry != 0 else { return nil }
+            defer { IOObjectRelease(entry) }
+            guard let data = IORegistryEntryCreateCFProperty(entry, "product-name" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Data else { return nil }
+            let raw = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .controlCharacters.union(.whitespacesAndNewlines))
+            let base = raw.components(separatedBy: " (").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return base.isEmpty ? nil : base
+        }
+        let platformName = readProductName(entry: IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/product"))
+            ?? readProductName(entry: IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice")))
         let kind = platformName
             ?? [("MacBookPro", "MacBook Pro"), ("MacBookAir", "MacBook Air"), ("MacBook", "MacBook"), ("Macmini", "Mac mini"), ("iMacPro", "iMac Pro"), ("iMac", "iMac"), ("MacPro", "Mac Pro")]
             .first { model.hasPrefix($0.0) }?.1 ?? "Mac"
@@ -287,7 +289,7 @@ private struct CurvePreview: View {
             .chartXScale(domain: 30...100)
             .chartYScale(domain: 0...top)
             .frame(height: 110)
-            Text("Ниже \(Int(from)) °C вентиляторами управляет сама macOS. С \(Int(from)) °C профиль подхватывает их с текущих оборотов и плавно доводит до максимума к \(Int(preset.maximumTemperature)) °C. Обратно macOS получает их ниже \(Int(from - band)) °C — так вентиляторы не переключаются туда-сюда.")
+            Text("Ниже \(Int(from)) °C вентиляторами управляет сама macOS. С \(Int(from)) °C профиль \(preset.mode == .manualCurve ? "поднимает обороты с \(preset.minimumRPM) до \(preset.maximumRPM) RPM к \(Int(preset.maximumTemperature)) °C" : "подхватывает их с текущих оборотов и плавно доводит до максимума к \(Int(preset.maximumTemperature)) °C"). Обратно macOS получает их ниже \(Int(from - band)) °C — так вентиляторы не переключаются туда-сюда.")
                 .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }

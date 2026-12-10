@@ -166,7 +166,7 @@ extension LimitPeriod {
 }
 
 struct HelperCapabilities: Equatable {
-    enum ChargeBackend: String, Equatable { case bclm, chte, ch0b, assertion, unsupported = "none" }
+    enum ChargeBackend: String, Equatable { case bclm, chte, ch0b, unsupported = "none" }
     enum AdapterBackend: String, Equatable { case chie, ch0i, unsupported = "none" }
 
     var fans: Int
@@ -174,6 +174,9 @@ struct HelperCapabilities: Equatable {
     var adapter: AdapterBackend
     var ftst: Bool
     var model: String
+
+    var supportsChargeControl: Bool { charge != .unsupported }
+    var supportsAdapterControl: Bool { adapter != .unsupported }
 
     static func parse(_ line: String) -> HelperCapabilities? {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)

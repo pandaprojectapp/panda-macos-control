@@ -166,6 +166,18 @@ struct BatterySnapshot {
         cycles = intVal("CycleCount")
         designCapacity = intVal("DesignCapacity")
         fullCapacity = intVal("AppleRawMaxCapacity")
+        if condition == nil {
+            let permanentFailure = (data["PermanentFailureStatus"] as? Int)
+                ?? (packData?["PermanentFailureStatus"] as? Int)
+                ?? (nested?["PermanentFailureStatus"] as? Int)
+            if let permanentFailure, permanentFailure != 0 {
+                condition = "Требует обслуживания"
+            } else if let health = healthPercent {
+                condition = health >= 80 ? "Нормальное" : "Требует обслуживания"
+            } else if permanentFailure == 0 {
+                condition = "Нормальное"
+            }
+        }
 
         let adapter = data["AdapterDetails"] as? [String: Any]
         adapterWatts = adapter?["Watts"] as? Int

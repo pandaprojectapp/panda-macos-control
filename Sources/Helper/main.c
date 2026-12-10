@@ -1,7 +1,5 @@
 #include "SMCReader.h"
 #include "helper_logic.h"
-#include <CoreFoundation/CoreFoundation.h>
-#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <errno.h>
 #include <math.h>
 #include <poll.h>
@@ -23,8 +21,7 @@ typedef enum {
     CHARGE_NONE = 0,
     CHARGE_BCLM,
     CHARGE_CHTE,
-    CHARGE_CH0B,
-    CHARGE_ASSERTION
+    CHARGE_CH0B
 } ChargeBackend;
 
 typedef enum {
@@ -48,7 +45,6 @@ static AdapterBackend adapterBackend = ADAPTER_NONE;
 
 static bool chargePaused;
 static uint64_t chargeDeadline;
-static IOPMAssertionID chargeAssertion = 0;
 
 static bool inflowDisabled;
 static uint64_t inflowDeadline;
@@ -142,13 +138,7 @@ static void detectCapabilities(uint32_t c) {
     } else if (keyWritable(c, KEY_CH0B, 1) && keyWritable(c, KEY_CH0C, 1)) {
         chargeBackend = CHARGE_CH0B;
     } else {
-        IOPMAssertionID probe = 0;
-        if (IOPMAssertionCreateWithName(CFSTR("ChargeInhibit"), kIOPMAssertionLevelOn, CFSTR("Panda charge capability probe"), &probe) == kIOReturnSuccess) {
-            IOPMAssertionRelease(probe);
-            chargeBackend = CHARGE_ASSERTION;
-        } else {
-            chargeBackend = CHARGE_NONE;
-        }
+        chargeBackend = CHARGE_NONE;
     }
 
     if (keyWritable(c, KEY_CHIE, 1)) {
@@ -165,7 +155,6 @@ static const char *chargeBackendName(void) {
     case CHARGE_BCLM: return "bclm";
     case CHARGE_CHTE: return "chte";
     case CHARGE_CH0B: return "ch0b";
-    case CHARGE_ASSERTION: return "assertion";
     default: return "none";
     }
 }
@@ -203,15 +192,6 @@ static bool setChargePaused(uint32_t c, bool pause) {
         ok = panda_smc_write(c, KEY_CH0B, &b, 1) && panda_smc_write(c, KEY_CH0C, &b, 1);
         break;
     }
-    case CHARGE_ASSERTION:
-        if (pause) {
-            if (chargeAssertion != 0) ok = true;
-            else ok = IOPMAssertionCreateWithName(CFSTR("ChargeInhibit"), kIOPMAssertionLevelOn, CFSTR("Panda MacOS Control: charge limit"), &chargeAssertion) == kIOReturnSuccess;
-        } else {
-            if (chargeAssertion != 0) { IOPMAssertionRelease(chargeAssertion); chargeAssertion = 0; }
-            ok = true;
-        }
-        break;
     default:
         return false;
     }
@@ -399,7 +379,7 @@ static void client(int fd, uint32_t c) {
 
     switch (cmd.type) {
     case PANDA_CMD_PING:
-        response = "OK PandaFanControlHelper/7\n";
+        response = "OK PandaFanControlHelper/8\n";
         break;
     case PANDA_CMD_CAPS:
         snprintf(capsBuffer, sizeof capsBuffer, "OK fans=%u charge=%s adapter=%s ftst=%u model=%s\n",

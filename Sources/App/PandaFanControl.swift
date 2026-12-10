@@ -511,19 +511,25 @@ enum DashboardPanel: String, CaseIterable {
                 .withSymbolConfiguration(.init(paletteColors: [.white, .systemOrange]))
             warning.toolTip = charger
         }
-        let limits = NSMenuItem(title: battery.activePeriod.map { "Лимит заряда: \($0.limit)% (\($0.name))" } ?? "Лимит заряда: \(battery.file.charge.limit)%", action: nil, keyEquivalent: "")
+        let chargeUnsupported = battery.helperReady && !battery.chargeControlSupported
+        let limitHeading = chargeUnsupported ? "Цель разрядки" : "Лимит заряда"
+        let limits = NSMenuItem(title: battery.activePeriod.map { "\(limitHeading): \($0.limit)% (\($0.name))" } ?? "\(limitHeading): \(battery.file.charge.limit)%", action: nil, keyEquivalent: "")
         let limitMenu = NSMenu()
         for value in [50, 60, 70, 80, 90, 100] {
             let item = limitMenu.addItem(withTitle: "\(value)%", action: #selector(setLimit(_:)), keyEquivalent: "")
             item.target = self; item.tag = value; item.state = value == battery.file.charge.limit ? .on : .off
         }
         limits.submenu = limitMenu
-        limits.isEnabled = !battery.helperMissing
+        limits.isEnabled = !battery.helperMissing && (!chargeUnsupported || battery.adapterControlSupported)
         menu.addItem(limits)
         for (title, mode) in [("Полная зарядка", ChargeMode.fullCharge), ("Приостановить зарядку", .pause), ("Разрядить до лимита", .discharge), ("Обычный режим", .normal)] {
             let item = menu.addItem(withTitle: title, action: #selector(setChargeMode(_:)), keyEquivalent: "")
             item.target = self; item.representedObject = mode.rawValue; item.state = battery.file.mode == mode ? .on : .off
-            item.isEnabled = !battery.helperMissing
+            switch mode {
+            case .fullCharge, .pause: item.isEnabled = !battery.helperMissing && !chargeUnsupported
+            case .discharge: item.isEnabled = !battery.helperMissing && (!chargeUnsupported || battery.adapterControlSupported)
+            case .normal: item.isEnabled = !battery.helperMissing
+            }
         }
         let sleep = menu.addItem(withTitle: battery.file.sleepBlocked ? "Разрешить сон" : "Запретить сон", action: #selector(toggleSleep), keyEquivalent: "")
         sleep.target = self
