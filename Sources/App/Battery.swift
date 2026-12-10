@@ -89,16 +89,17 @@ struct BatteryFile: Codable, Equatable {
 struct BatterySample: Identifiable { var id: Date { date }; let date: Date; let level: Int; let temperature: Double?; let watts: Double? }
 
 enum Helper {
-    static let version = "OK PandaFanControlHelper/6"
+    static let version = "OK PandaFanControlHelper/7"
     static func request(_ command: String) -> String? { AppState.helperRequest(command) }
-    /// The helper refuses other models (see Sources/Helper/main.c): SMC writes are verified only on this one.
+    /// Supports Apple Silicon (M1–M5+) and verified Intel MacBookPro16,1.
     static let supported: Bool = {
-        var size = 0
-        sysctlbyname("hw.model", nil, &size, nil, 0)
-        var raw = [CChar](repeating: 0, count: max(size, 1))
-        return sysctlbyname("hw.model", &raw, &size, nil, 0) == 0 && String(cString: raw) == "MacBookPro16,1"
+        #if arch(arm64)
+        return BatterySnapshot.model.hasPrefix("Mac")
+        #else
+        return BatterySnapshot.model == "MacBookPro16,1"
+        #endif
     }()
-    static let unsupportedText = "Управление вентиляторами и зарядкой пока проверено только на MacBook Pro 16″ (2019, MacBookPro16,1). На этом Mac работает мониторинг: датчики, обороты, процессы и состояние аккумулятора."
+    static let unsupportedText = "Управление вентиляторами и зарядкой поддерживается на Apple Silicon (M1–M5) и MacBook Pro 16″ (2019, MacBookPro16,1). На этом Mac работает мониторинг: датчики, обороты, процессы и состояние аккумулятора."
 }
 
 @MainActor final class BatteryController: ObservableObject {
@@ -109,6 +110,10 @@ enum Helper {
     @Published private(set) var helperReady = false
     /// Set after the first answer (or silence) from the helper, so nothing is locked or nagged about at launch.
     @Published private(set) var helperChecked = false
+    /// Capabilities reported by the privileged helper via CAPS.
+    @Published private(set) var capabilities: HelperCapabilities?
+    /// True when the helper actively disconnects adapter inflow via SMC (CHIE / CH0I).
+    @Published private(set) var helperInflowActive = false
     /// Fan, charge, sleep and low-power control need the helper: locked when it is missing, outdated or unsupported here.
     var helperMissing: Bool { !Helper.supported || (helperChecked && !helperReady) }
     @Published private(set) var message: String?
@@ -129,7 +134,7 @@ enum Helper {
     var currentLimit: Int? { effectiveCharge.enabled ? effectiveCharge.limit : nil }
     private var oldFile: BatteryFile
     private var inflowAssertion: IOPMAssertionID = 0
-    private var discharging: Bool { inflowAssertion != 0 }
+    private var discharging: Bool { inflowAssertion != 0 || helperInflowActive }
     private var wasPlugged: Bool?
     private var assertion: IOPMAssertionID = 0
     private var assertionDisplay: Bool?
@@ -138,6 +143,10 @@ enum Helper {
     private var timer: Timer?
     private let queue = DispatchQueue(label: "panda.battery.helper")
     private var busy = false
+    private var lastSentChargePaused: Bool?
+    private var lastChargeSync = Date.distantPast
+    private var lastSentInflowDisabled: Bool?
+    private var lastInflowSync = Date.distantPast
     private let url: URL = {
         let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/PandaFanControl", isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -198,7 +207,7 @@ enum Helper {
     // MARK: Loop
 
     func tick() {
-        guard let b = BatterySnapshot.read() else { battery = nil; return }
+        guard let b = BatterySnapshot.read(smcTemp: Telemetry.batteryTemperature()) else { battery = nil; return }
         battery = b
         smcLimit = Self.readLimit()
         if samples.last.map({ Date().timeIntervalSince($0.date) >= 30 }) ?? true { // 30 s: charts fill up quickly, 2880 points = 24 h
@@ -263,19 +272,72 @@ enum Helper {
     private var lastHelperCheck = Date.distantPast
 
     private func sync(_ d: ChargeDecision) {
-        setInflowDisabled(d.discharge)
+        let currentCaps = capabilities
+        let hasHelperAdapter = currentCaps?.adapter == .chie || currentCaps?.adapter == .ch0i
+        if hasHelperAdapter {
+            setInflowDisabled(false)
+        } else if currentCaps != nil {
+            setInflowDisabled(d.discharge)
+        }
+
         let limit = smcLimit
         let blockSleep = file.sleepBlocked
-        // Talk to the helper only when there is something to send, plus a liveness check once a minute.
-        let needed = limit != d.limit || blockSleep || Date().timeIntervalSince(lastHelperCheck) >= 60
+        let now = Date()
+        let prevChargePaused = lastSentChargePaused
+        let prevInflowDisabled = lastSentInflowDisabled
+        let chargeNeedSync: Bool = {
+            guard let caps = currentCaps else { return helperReady }
+            switch caps.charge {
+            case .bclm: return limit != d.limit
+            case .chte, .ch0b, .assertion:
+                return prevChargePaused != d.paused || (d.paused && now.timeIntervalSince(lastChargeSync) >= 20)
+            case .unsupported: return false
+            }
+        }()
+        let inflowNeedSync = hasHelperAdapter && (prevInflowDisabled != d.discharge || (d.discharge && now.timeIntervalSince(lastInflowSync) >= 10))
+        let needed = (helperReady && currentCaps == nil) || chargeNeedSync || inflowNeedSync || blockSleep || now.timeIntervalSince(lastHelperCheck) >= 60
         guard Helper.supported, needed, !busy else { return }
+
         busy = true
-        lastHelperCheck = Date()
+        lastHelperCheck = now
+        let lastChargeTime = lastChargeSync
+        let lastInflowTime = lastInflowSync
         queue.async {
             let ready = Helper.request("PING") == Helper.version
+            var caps = currentCaps
             var problems: [String] = []
+            var sentCharge: Bool? = nil
+            var sentInflow: Bool? = nil
+
             if ready {
-                if limit != d.limit, Helper.request("LIMIT \(d.limit)") != "OK limit" { problems.append("лимит не записан") }
+                if caps == nil, let rawCaps = Helper.request("CAPS") {
+                    caps = HelperCapabilities.parse(rawCaps)
+                }
+                if let caps {
+                    switch caps.charge {
+                    case .bclm:
+                        if limit != d.limit, Helper.request("LIMIT \(d.limit)") != "OK limit" { problems.append("лимит не записан") }
+                    case .chte, .ch0b, .assertion:
+                        if prevChargePaused != d.paused || (d.paused && now.timeIntervalSince(lastChargeTime) >= 20) {
+                            if Helper.request("CHARGE \(d.paused ? 0 : 1)") == "OK charge" {
+                                sentCharge = d.paused
+                            } else {
+                                problems.append("пауза зарядки не применена")
+                            }
+                        }
+                    case .unsupported:
+                        break
+                    }
+                    if caps.adapter == .chie || caps.adapter == .ch0i {
+                        if prevInflowDisabled != d.discharge || (d.discharge && now.timeIntervalSince(lastInflowTime) >= 10) {
+                            if Helper.request("INFLOW \(d.discharge ? 0 : 1)") == "OK inflow" {
+                                sentInflow = d.discharge
+                            } else if d.discharge {
+                                problems.append("разрядка от сети отклонена")
+                            }
+                        }
+                    }
+                }
                 // Lease renewal: the helper re-enables sleep itself if the app stops answering.
                 if blockSleep, Helper.request("SLEEPBLOCK 1") != "OK sleep" { problems.append("запрет сна не применён") }
             }
@@ -283,10 +345,36 @@ enum Helper {
                 self.busy = false
                 self.helperReady = ready
                 self.helperChecked = true
+                if ready {
+                    self.capabilities = caps
+                    if let sentCharge {
+                        self.lastSentChargePaused = sentCharge
+                        self.lastChargeSync = Date()
+                    }
+                    if let sentInflow {
+                        self.lastSentInflowDisabled = sentInflow
+                        self.lastInflowSync = Date()
+                        self.helperInflowActive = sentInflow
+                    }
+                } else {
+                    self.capabilities = nil
+                    self.lastSentChargePaused = nil
+                    self.lastSentInflowDisabled = nil
+                    self.helperInflowActive = false
+                }
                 // A missing helper is shown by the banner under the window header, not as an error here.
                 self.message = ready && !problems.isEmpty ? "Помощник: " + problems.joined(separator: ", ") + "." : nil
             }
         }
+    }
+
+    func shutdown() {
+        setInflowDisabled(false)
+        if assertion != 0 { IOPMAssertionRelease(assertion); assertion = 0; assertionDisplay = nil }
+        guard helperReady else { return }
+        if helperInflowActive || lastSentInflowDisabled == true { _ = Helper.request("INFLOW 1") }
+        if lastSentChargePaused == true { _ = Helper.request("CHARGE 1") }
+        if file.sleepBlocked { _ = Helper.request("SLEEPBLOCK 0") }
     }
 
     /// macOS's private "DisableInflow" assertion runs the Mac from the battery while the adapter stays plugged in.
@@ -324,6 +412,8 @@ enum Helper {
         if file.sleepBlocked {
             let unplugged = wasPlugged == true && !b.physicallyConnected
             if (!b.physicallyConnected && b.level <= file.sleepResumeLevel) || (file.sleepResumeOnUnplug && unplugged) {
+                if assertion != 0 { IOPMAssertionRelease(assertion); assertion = 0 }
+                assertionDisplay = nil
                 setSleepBlocked(false); log("Сон", "снова разрешён автоматически"); return
             }
         }
@@ -462,7 +552,7 @@ enum Helper {
         case "discharge": action = .discharge
         case "calibrate": action = .calibrate
         case "limit": action = parts.count > 1 ? Int(parts[1]).map(TaskAction.setLimit) : nil
-        case "sleep": action = parts.count > 1 ? (parts[1] == "block" ? .blockSleep : .allowSleep) : nil
+        case "sleep": action = parts.count > 1 ? (parts[1] == "block" ? .blockSleep : parts[1] == "allow" ? .allowSleep : nil) : nil
         case "lowpower": action = parts.count > 1 ? LowPowerMode(rawValue: parts[1]).map(TaskAction.lowPower) : nil
         default: action = nil
         }
@@ -537,7 +627,7 @@ enum BatteryCLI {
             guard let limit = BatteryController.readLimit() else { return fail("Не удалось прочитать лимит из SMC") }
             print(limit)
         case "get-temp":
-            guard let t = BatterySnapshot.read()?.temperature else { return fail("Температура недоступна") }
+            guard let t = BatterySnapshot.read(smcTemp: Telemetry.batteryTemperature())?.temperature else { return fail("Температура недоступна") }
             print(String(format: "%.1f", t))
         case "get-state":
             guard let b = BatterySnapshot.read() else { return fail("Аккумулятор недоступен") }

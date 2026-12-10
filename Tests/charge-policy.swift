@@ -86,6 +86,20 @@ import Foundation
         precondition(d(50, step: .dischargeLow).discharge && !d(10, step: .dischargeLow).discharge)
         s.enabled = false
         precondition(d(90).limit == 100)
+
+        // Apple Silicon binary charge pause & CAPS parsing
+        s.enabled = true; s.limit = 80; s.sailing = 5; s.heatProtection = false; s.autoDischarge = false
+        precondition(!d(79).paused)
+        precondition(d(80).paused)
+        precondition(d(77, paused: true).paused)
+        precondition(!d(75, paused: true).paused)
+
+        let caps1 = HelperCapabilities.parse("OK fans=1 charge=none adapter=chie ftst=0 model=Mac17,2\n")
+        precondition(caps1 == HelperCapabilities(fans: 1, charge: .unsupported, adapter: .chie, ftst: false, model: "Mac17,2"))
+        let caps2 = HelperCapabilities.parse("OK fans=2 charge=chte adapter=chie ftst=1 model=Mac16,6")
+        precondition(caps2 == HelperCapabilities(fans: 2, charge: .chte, adapter: .chie, ftst: true, model: "Mac16,6"))
+        precondition(HelperCapabilities.parse("ERR request") == nil)
+        precondition(HelperCapabilities.parse("OK fans=99 charge=none adapter=none") == nil)
         print("Политика зарядки: тесты пройдены")
     }
 }

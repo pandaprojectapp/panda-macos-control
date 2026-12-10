@@ -15,8 +15,12 @@ final class AppState: ObservableObject {
     @Published private(set) var recoveryMessage: String?
     private(set) var recoveryDetails: String?
 
+    var hasFans: Bool { !snapshot.fans.isEmpty }
     var automaticConfirmed: Bool {
-        snapshot.fans.map(\.id) == [0, 1] && snapshot.fans.allSatisfy { $0.mode == 0 }
+        hasFans && snapshot.fans.allSatisfy(\.isAutomatic)
+    }
+    var manualConfirmed: Bool {
+        hasFans && snapshot.fans.allSatisfy(\.isManual)
     }
     var fanTargets: [Int: Int]? {
         guard var preset = presets.first(where: { $0.id == selectedPreset }),
@@ -42,7 +46,7 @@ final class AppState: ObservableObject {
         if let id = UserDefaults.standard.string(forKey: Self.rememberedKey).flatMap(UUID.init(uuidString:)), presets.contains(where: { $0.id == id }) {
             selectedPreset = id
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                guard let self, self.activeProfile == nil else { return }
+                guard let self, self.activeProfile == nil, self.hasFans else { return }
                 self.refresh()
                 self.applyProfile()
             }
@@ -55,7 +59,7 @@ final class AppState: ObservableObject {
 
     func refresh() {
         snapshot = Telemetry.read()
-        if selectedSensorID == nil { selectedSensorID = snapshot.sensors.first?.id }
+        if selectedSensorID == nil { selectedSensorID = snapshot.activeSensor ?? snapshot.sensors.first?.id }
     }
 
     @Published private(set) var applying = false
@@ -89,7 +93,7 @@ final class AppState: ObservableObject {
         let data = Data((command + "\n").utf8)
         guard data.withUnsafeBytes({ write(fd, $0.baseAddress, $0.count) }) == data.count else { return nil }
         var bytes: [UInt8] = []
-        while bytes.count < 128 {
+        while bytes.count < 256 {
             var byte: UInt8 = 0
             guard read(fd, &byte, 1) == 1 else { return nil }
             if byte == 10 { return String(bytes: bytes, encoding: .utf8) }
@@ -137,9 +141,8 @@ final class AppState: ObservableObject {
         "Активен профиль: \(profile.name). Ниже \(Int(profile.minimumTemperature)) °C вентиляторами управляет macOS."
     }
 
-
     func applyProfile() {
-        guard !applying, !restoring, var profile = presets.first(where: { $0.id == selectedPreset }) else { return }
+        guard !applying, !restoring, hasFans, var profile = presets.first(where: { $0.id == selectedPreset }) else { return }
         profile.sensorID = profile.sensorID ?? selectedSensorID
         recordHandover()
         // Already below "От": the profile is on, but macOS keeps the fans until it gets hotter.
@@ -156,13 +159,20 @@ final class AppState: ObservableObject {
     /// `takeover`: a background APPLY that takes the fans back from macOS above "От" without the UI's busy state.
     private func sendProfile(_ profile: Preset, renewal: Bool, takeover: Bool = false) {
         guard !applying, !renewing, !restoring else { return }
-        guard let targets = targets(for: profile), let left = targets[0], let right = targets[1], targets.count == 2 else {
+        let orderedFans = snapshot.fans.sorted { $0.id < $1.id }
+        guard let targets = targets(for: profile), !orderedFans.isEmpty else {
+            activeProfile = nil
+            error = "Нет данных выбранного датчика или вентиляторы не обнаружены."
+            return
+        }
+        let values = orderedFans.compactMap { targets[$0.id] }
+        guard values.count == orderedFans.count else {
             activeProfile = nil
             error = "Нет данных выбранного датчика или диапазон профиля неверен."
             return
         }
         if renewal { renewing = true } else { applying = true }
-        let command = "\(renewal && !takeover ? "UPDATE" : "APPLY") \(left) \(right)"
+        let command = "\(renewal && !takeover ? "UPDATE" : "APPLY") " + values.map(String.init).joined(separator: " ")
         let profile = profile
         DispatchQueue.global(qos: .userInitiated).async {
             let version = Self.helperRequest("PING")
@@ -174,7 +184,7 @@ final class AppState: ObservableObject {
                 // The user returned control to macOS while this renewal was in flight.
                 if renewal && self.activeProfile == nil { return }
                 self.refresh()
-                if result == "OK profile", self.snapshot.fans.map(\.id) == [0, 1], self.snapshot.fans.allSatisfy({ $0.mode == 1 }) {
+                if result == "OK profile", self.manualConfirmed {
                     if takeover { self.handedToMacOS = false; self.recoveryMessage = "Активен профиль: \(profile.name)" }
                     if !renewal {
                         self.handedToMacOS = false
@@ -200,7 +210,7 @@ final class AppState: ObservableObject {
                     } else {
                         reason = "Системный помощник не подтвердил профиль" + (result.map { " (\($0))" } ?? " (нет ответа)") + "."
                     }
-                    self.error = reason + (self.automaticConfirmed ? " Оба вентилятора в режиме macOS." : " Возврат в режим macOS не подтверждён.")
+                    self.error = reason + (self.automaticConfirmed ? " Управление вентиляторами у macOS." : " Возврат в режим macOS не подтверждён.")
                 }
             }
         }
@@ -238,7 +248,7 @@ final class AppState: ObservableObject {
             guard idleTicks % 3 == 0 else { return }
         }
         refresh()
-        guard let active = activeProfile else { return }
+        guard let active = activeProfile, hasFans else { return }
         // Renew with the preset's current values so edits to an active profile take effect.
         var current = presets.first { $0.id == active.id && $0.valid } ?? active
         current.sensorID = current.sensorID ?? active.sensorID ?? selectedSensorID
@@ -259,7 +269,7 @@ final class AppState: ObservableObject {
         activeProfile = nil
         UserDefaults.standard.removeObject(forKey: Self.rememberedKey)
         handedToMacOS = false
-        guard !restoring else { return }
+        guard hasFans, !restoring else { return }
         restoring = true
         recoveryMessage = nil
         recoveryDetails = nil
@@ -270,7 +280,7 @@ final class AppState: ObservableObject {
                 if self.automaticConfirmed {
                     self.restoring = false
                     self.error = nil
-                    self.recoveryMessage = "Оба вентилятора в режиме macOS."
+                    self.recoveryMessage = "Управление вентиляторами у macOS."
                 } else {
                     self.finishRecovery(response)
                 }
@@ -285,12 +295,17 @@ final class AppState: ObservableObject {
             self.restoring = false
             if self.automaticConfirmed {
                 self.error = nil
-                self.recoveryMessage = "Оба вентилятора в режиме macOS."
+                self.recoveryMessage = "Управление вентиляторами у macOS."
             } else {
                 self.recoveryMessage = "Автоматический режим не подтверждён. Не запускайте нагрузку."
                 self.recoveryDetails = output.isEmpty ? (response ?? "Код завершения: \(code)") : output
             }
         }
+    }
+
+    func shutdown() {
+        guard activeProfile != nil && !handedToMacOS && hasFans else { return }
+        _ = Self.helperRequest("RESTORE")
     }
 
     func clearError() { error = nil }
@@ -303,9 +318,9 @@ final class AppState: ObservableObject {
         "\"" + value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
     }
 
-
     func addPreset() {
-        let p = Preset(id: UUID(), name: "Новый пресет", sensorID: selectedSensorID, minimums: snapshot.fans.map { $0.minimum ?? 2000 })
+        let mins = snapshot.fans.isEmpty ? [2000] : snapshot.fans.map { $0.minimum ?? 2000 }
+        let p = Preset(id: UUID(), name: "Новый пресет", sensorID: selectedSensorID, minimums: mins)
         presets.append(p); selectedPreset = p.id; save()
     }
 
@@ -340,7 +355,6 @@ final class AppState: ObservableObject {
         guard let id = selectedPreset, let i = presets.firstIndex(where: { $0.id == id }) else { return nil }
         return Binding(get: { self.presets[i] }, set: { self.presets[i] = $0 })
     }
-
 }
 
 /// Login-item state, read once: SMAppService.status is a synchronous XPC call and was being hit on every redraw.
@@ -368,7 +382,7 @@ enum DashboardPanel: String, CaseIterable {
             }
             print("CPU: \(cpu)% · \(memory) · процессов: \(sample.processes.count)")
             for row in sample.processes.prefix(5) { print("\(row.id)\t\(row.cpu)%\t\(row.memory)\t\(row.name)") }
-            if let battery = BatterySnapshot.read() {
+            if let battery = BatterySnapshot.read(smcTemp: Telemetry.batteryTemperature()) {
                 print("Аккумулятор: \(battery.level)% · адаптер: \(battery.pluggedIn) · зарядка: \(battery.charging.map(String.init) ?? "—")")
             } else { print("Аккумулятор недоступен") }
             return
@@ -411,6 +425,11 @@ enum DashboardPanel: String, CaseIterable {
         }
         updateStatus()
         if battery.file.appearance.openWindowAtLaunch && !launchedAtLogin { showWindow() } else { state.windowVisible = false }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        state.shutdown()
+        battery.shutdown()
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -461,16 +480,27 @@ enum DashboardPanel: String, CaseIterable {
             item.image = NSImage(systemSymbolName: "exclamationmark.shield.fill", accessibilityDescription: nil)?.withSymbolConfiguration(.init(paletteColors: [.systemOrange]))
             menu.addItem(.separator())
         }
-        let profiles = NSMenuItem(title: "Профиль", action: nil, keyEquivalent: "")
+        let profileTitle = state.activeProfile.map { "Профиль: \($0.name)" } ?? "Профиль: Авто (macOS)"
+        let profiles = NSMenuItem(title: profileTitle, action: nil, keyEquivalent: "")
         let choices = NSMenu()
         profiles.submenu = choices
         menu.addItem(profiles)
-        if state.presets.isEmpty { choices.addItem(withTitle: "Нет профилей", action: nil, keyEquivalent: "") }
-        for preset in state.presets {
-            let item = choices.addItem(withTitle: preset.name, action: #selector(selectProfile(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = preset.id.uuidString
-            item.state = preset.id == state.selectedPreset ? .on : .off
+        let autoItem = choices.addItem(withTitle: "Авто (macOS)", action: #selector(restoreAutoFromMenu), keyEquivalent: "")
+        autoItem.target = self
+        autoItem.state = state.activeProfile == nil ? .on : .off
+        autoItem.isEnabled = state.hasFans && !battery.helperMissing
+        if state.presets.isEmpty {
+            choices.addItem(.separator())
+            choices.addItem(withTitle: "Нет сохранённых профилей", action: nil, keyEquivalent: "")
+        } else {
+            choices.addItem(.separator())
+            for preset in state.presets {
+                let item = choices.addItem(withTitle: preset.name, action: #selector(selectProfile(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = preset.id.uuidString
+                item.state = preset.id == state.activeProfile?.id ? .on : .off
+                item.isEnabled = state.hasFans && !battery.helperMissing
+            }
         }
         menu.addItem(.separator())
         let level = battery.battery.map { "\($0.level)% · " } ?? ""
@@ -509,9 +539,12 @@ enum DashboardPanel: String, CaseIterable {
 
     @objc private func openWindowFromMenu() { showWindow() }
 
+    @objc private func restoreAutoFromMenu() { state.restoreAutomatic() }
+
     @objc private func selectProfile(_ sender: NSMenuItem) {
         guard let value = sender.representedObject as? String, let id = UUID(uuidString: value) else { return }
         state.selectedPreset = id
+        state.applyProfile()
     }
 
     @objc private func setLimit(_ sender: NSMenuItem) {

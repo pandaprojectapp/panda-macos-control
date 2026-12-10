@@ -79,7 +79,12 @@ struct DashboardView: View {
 
     private var fansPanel: some View {
         PandaCard(title: "Вентиляторы", icon: "fan.fill") {
-            ForEach(Array(state.snapshot.fans), id: \.id) { fan in fanRow(fan) }
+            if state.snapshot.fans.isEmpty {
+                Text("В этом Mac нет вентиляторов (пассивное охлаждение).")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else {
+                ForEach(Array(state.snapshot.fans), id: \.id) { fan in fanRow(fan) }
+            }
         }
     }
 
@@ -88,7 +93,10 @@ struct DashboardView: View {
                 profileEditor
                 Divider().padding(.vertical, 4)
                 VStack(alignment: .leading, spacing: 6) {
-                        if state.automaticConfirmed && state.activeProfile == nil {
+                        if !state.hasFans {
+                            Text("У этого Mac нет вентиляторов — управление охлаждением недоступно.")
+                                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        } else if state.automaticConfirmed && state.activeProfile == nil {
                             Button { state.applyProfile() } label: { Label("Применить профиль", systemImage: "play.fill") }
                                 .buttonStyle(.borderedProminent).tint(.blue)
                                 .disabled(state.applying || state.restoring || state.fanTargets == nil || battery.helperMissing)
@@ -114,11 +122,11 @@ struct DashboardView: View {
                 SpinningFan(rpm: fan.rpm)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(fanName(fan.id)).font(.headline)
-                    Text(fan.mode == 0 ? "Автоматически" : "Ручное управление")
+                    Text(fan.isAutomatic ? "Автоматически" : "Ручное управление")
                         .font(.caption.weight(.semibold))
                         .padding(.horizontal, 7).padding(.vertical, 2)
-                        .background(Capsule().fill((fan.mode == 0 ? Color.green : Color.orange).opacity(0.18)))
-                        .foregroundStyle(fan.mode == 0 ? Color.green : Color.orange)
+                        .background(Capsule().fill((fan.isAutomatic ? Color.green : Color.orange).opacity(0.18)))
+                        .foregroundStyle(fan.isAutomatic ? Color.green : Color.orange)
                 }
                 Spacer()
                 Text(fan.rpm.map { "\($0.formatted())" } ?? "—").monospacedDigit()
@@ -205,13 +213,25 @@ struct DashboardView: View {
         return state.snapshot.sensors.first { $0.id == id } ?? state.snapshot.sensors.first
     }
 
-    /// "MacBook Pro 16″ · Intel": model family from hw.model, diagonal from the built-in panel's physical size.
+    /// "MacBook Pro 14″ · Apple M5": product name from IORegistry / hw.model, diagonal and CPU brand.
     private static let machine: String = {
-        var size = 0
-        sysctlbyname("hw.model", nil, &size, nil, 0)
-        var raw = [CChar](repeating: 0, count: max(size, 1))
-        let model = sysctlbyname("hw.model", &raw, &size, nil, 0) == 0 ? String(cString: raw) : ""
-        let kind = [("MacBookPro", "MacBook Pro"), ("MacBookAir", "MacBook Air"), ("MacBook", "MacBook"), ("Macmini", "Mac mini"), ("iMacPro", "iMac Pro"), ("iMac", "iMac"), ("MacPro", "Mac Pro")]
+        func sysctlText(_ name: String) -> String {
+            var size = 0
+            sysctlbyname(name, nil, &size, nil, 0)
+            var raw = [CChar](repeating: 0, count: max(size, 1))
+            return sysctlbyname(name, &raw, &size, nil, 0) == 0 ? String(cString: raw) : ""
+        }
+        let model = sysctlText("hw.model")
+        let platformName: String? = {
+            let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
+            guard service != 0 else { return nil }
+            defer { IOObjectRelease(service) }
+            guard let data = IORegistryEntryCreateCFProperty(service, "product-name" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Data else { return nil }
+            let s = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .controlCharacters.union(.whitespacesAndNewlines))
+            return s.isEmpty ? nil : s
+        }()
+        let kind = platformName
+            ?? [("MacBookPro", "MacBook Pro"), ("MacBookAir", "MacBook Air"), ("MacBook", "MacBook"), ("Macmini", "Mac mini"), ("iMacPro", "iMac Pro"), ("iMac", "iMac"), ("MacPro", "Mac Pro")]
             .first { model.hasPrefix($0.0) }?.1 ?? "Mac"
         let builtIn = NSScreen.screens.compactMap { $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID }.first { CGDisplayIsBuiltin($0) != 0 }
         let inches = builtIn.map { id -> String in
@@ -219,16 +239,21 @@ struct DashboardView: View {
             return mm.width > 0 ? "\(Int((hypot(mm.width, mm.height) / 25.4).rounded()))″" : ""
         } ?? ""
         var arm = 0, armSize = MemoryLayout<Int>.size
-        let arch = sysctlbyname("hw.optional.arm64", &arm, &armSize, nil, 0) == 0 && arm == 1 ? "Apple Silicon" : "Intel"
+        let isArm = sysctlbyname("hw.optional.arm64", &arm, &armSize, nil, 0) == 0 && arm == 1
+        let brand = sysctlText("machdep.cpu.brand_string")
+        let arch = isArm ? (brand.hasPrefix("Apple") ? brand : "Apple Silicon") : "Intel"
         return [[kind, inches].filter { !$0.isEmpty }.joined(separator: " "), arch].joined(separator: " · ")
     }()
 
     private func rpmLabel(_ value: Int?) -> String { value.map { $0.formatted() } ?? "—" }
 
-    private func fanName(_ id: Int) -> String { id == 0 ? "Левый вентилятор" : id == 1 ? "Правый вентилятор" : "Вентилятор \(id + 1)" }
+    private func fanName(_ id: Int) -> String {
+        if state.snapshot.fans.count == 1 { return "Вентилятор" }
+        return id == 0 ? "Левый вентилятор" : id == 1 ? "Правый вентилятор" : "Вентилятор \(id + 1)"
+    }
 }
 
-/// What the profile does with the left fan: below "От" macOS drives it (grey zone), from "От" the profile ramps
+/// What the profile does with the fan: below "От" macOS drives it (grey zone), from "От" the profile ramps
 /// from macOS's speed at that moment (here: the minimum, the usual case) up to its ceiling at "До".
 private struct CurvePreview: View {
     @ObservedObject var state: AppState
@@ -238,8 +263,9 @@ private struct CurvePreview: View {
 
     private var points: [Point] {
         let from = preset.minimumTemperature
+        let fanID = state.snapshot.fans.first?.id ?? 0
         return stride(from: from, through: 100, by: 1).enumerated().compactMap { i, t in
-            FanTargets.rpm(for: preset, temperature: t, fans: state.snapshot.fans)?[0].map { Point(id: i, temperature: t, rpm: $0) }
+            FanTargets.rpm(for: preset, temperature: t, fans: state.snapshot.fans)?[fanID].map { Point(id: i, temperature: t, rpm: $0) }
         }
     }
 

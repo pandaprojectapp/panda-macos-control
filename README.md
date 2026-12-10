@@ -5,14 +5,14 @@
 <h1 align="center">Panda MacOS Control</h1>
 
 <p align="center">
-  <b>Вентиляторы, аккумулятор и диспетчер задач для Intel Mac — в одном бесплатном приложении.</b><br>
+  <b>Вентиляторы, аккумулятор и диспетчер задач для Intel и Apple Silicon Mac — в одном бесплатном приложении.</b><br>
   Без лицензий, подписок, рекламы и телеметрии. Открытый исходный код.
 </p>
 
 <p align="center">
   <a href="https://github.com/pandaprojectapp/panda-macos-control/releases/latest"><img src="https://img.shields.io/github/v/release/pandaprojectapp/panda-macos-control?label=%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F&color=00b4d8" alt="Версия"></a>
   <img src="https://img.shields.io/badge/macOS-13%2B-black?logo=apple" alt="macOS 13+">
-  <img src="https://img.shields.io/badge/Mac-Intel-0071c5" alt="Intel">
+  <img src="https://img.shields.io/badge/Mac-Intel%20%7C%20Apple%20Silicon-0071c5" alt="Intel & Apple Silicon">
   <a href="LICENSE"><img src="https://img.shields.io/badge/%D0%BB%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-green" alt="MIT"></a>
   <img src="https://img.shields.io/badge/%D1%81%D0%B4%D0%B5%D0%BB%D0%B0%D0%BD%D0%BE%20%D1%81-Claude%20Code-d97757" alt="Сделано с Claude Code">
 </p>
@@ -71,16 +71,17 @@
   <img src="docs/screenshots/charging-dark.png" width="49%" alt="Лимит заряда, тёмная тема">
 </p>
 
-## Совместимость
+## Совместимость (ветка `apple-silicon`)
 
 | | |
 |---|---|
-| macOS | 13 Ventura и новее (проверено на macOS 26) |
-| Процессор | Intel. Apple Silicon пока не поддерживается |
-| Мониторинг (датчики, обороты, процессы, аккумулятор) | любой Intel Mac с AppleSMC |
-| Управление вентиляторами и зарядкой | **проверено на MacBook Pro 16″ 2019 (MacBookPro16,1)** |
+| macOS | 13 Ventura и новее (проверено на macOS 26 и macOS 27.2.1) |
+| Процессор | Apple Silicon (M1–M5) и Intel |
+| Мониторинг (датчики, обороты, процессы, аккумулятор) | любой Apple Silicon или Intel Mac с AppleSMC |
+| Управление вентиляторами | MacBook Pro на Apple Silicon (0/1/2+ вентиляторов, поддержка `F*Md`/`F*md`, `Ftst` и zero-RPM) и `MacBookPro16,1` |
+| Управление зарядкой | `BCLM` (Intel), `CHTE`/`CH0B` (Apple Silicon M1–M4), `CHIE`/`CH0I` (разрядка от сети). На новейших M5 + macOS 27 Apple убрала SMC-ключи лимита заряда (`BCLM`/`CHTE`/`CH0B` — используется встроенный лимит macOS, а разрядка через `CHIE` сохраняется). |
 
-Запись в контроллер SMC на неподходящей модели может работать неправильно, поэтому управление включается только на проверенной модели. На других Mac приложение честно пишет, что доступен только мониторинг. Если у вас другой Intel Mac и вы готовы помочь с проверкой — создайте issue.
+Запись в контроллер SMC на неподходящей модели Intel ограничена белым списком (`MacBookPro16,1`), а на Apple Silicon помощник при старте сам определяет доступные ключи и возможности железа (`CAPS`). На моделях без вентиляторов (MacBook Air) доступен мониторинг датчиков, батарея и диспетчер задач.
 
 ## Установка
 
@@ -115,9 +116,9 @@
 
 - `Sources/App` — приложение на SwiftUI: интерфейс, профили, логика зарядки, расписание.
 - `Sources/SMCReader` — небольшая библиотека на C для чтения и записи ключей AppleSMC.
-- `Sources/Helper` — системный помощник (LaunchDaemon). Принимает только узкий набор команд через локальный сокет, проверяет пользователя, ограничивает значения и сам возвращает вентиляторы и сон под управление macOS, если приложение перестало продлевать команды.
-- Лимит заряда — ключ SMC `BCLM`. Контроллер считает заряд по-своему (бывает на 1–3 пункта ниже, чем показывает macOS), поэтому Panda пересчитывает лимит: зарядка останавливается ровно на том проценте, который вы выставили и видите в строке меню.
-- Разрядка при подключённом адаптере — системное утверждение питания macOS `DisableInflow`. Оно принадлежит процессу приложения, поэтому macOS снимает его сама, если приложение закрылось.
+- `Sources/Helper` — системный помощник (LaunchDaemon, протокол v7). Принимает только узкий набор команд через локальный сокет (`PING`, `CAPS`, `APPLY`, `UPDATE`, `RESTORE`, `LIMIT`, `CHARGE`, `INFLOW`, `SLEEPBLOCK`, `LOWPOWER`), проверяет пользователя, определяет поддерживаемые ключи железа и сам возвращает вентиляторы, питание от сети и сон под управление macOS, если приложение перестало продлевать аренду.
+- Ограничение и пауза заряда — на Intel ключ `BCLM` (с пересчётом под разницу между сырым процентом контроллера и процентом macOS), на Apple Silicon M1–M4 — ключи `CHTE` или `CH0B`/`CH0C` (при наличии), на новейших M5 + macOS 27 — встроенный лимит macOS (`charge=none`).
+- Разрядка при подключённом адаптере — на Apple Silicon отключение притока через SMC `CHIE`/`CH0I` (с жёсткой арендой 30 с и защитой при заряде `<= 15%`), либо системное утверждение питания macOS `DisableInflow`.
 - Настройки: `~/Library/Application Support/PandaFanControl/` (`presets.json`, `battery.json`).
 
 ## Сборка из исходников
@@ -134,10 +135,14 @@ open PandaMacOSControl.app
 Тесты логики:
 
 ```bash
+clang -Wall -Wextra -Werror -I Sources/Helper Tests/helper-tests.c -o .build/helper-tests && .build/helper-tests
 swiftc Tests/charge-policy.swift Sources/App/ChargePolicy.swift -o .build/charge-policy-tests && .build/charge-policy-tests
 swiftc Tests/system-monitor.swift Sources/App/SystemMonitor.swift -o .build/system-monitor-tests && .build/system-monitor-tests
 swiftc Tests/fan-curve.swift Sources/App/FanCurve.swift -o .build/fan-curve-tests && .build/fan-curve-tests
+clang -Wall -Wextra -Werror -I Sources/SMCReader/include -c Sources/SMCReader/SMCReader.c -o .build/SMCReader.o && swiftc -I Sources/SMCReader/include .build/SMCReader.o Tests/shared-target.swift Sources/App/FanCurve.swift Sources/App/Presets.swift Sources/App/Telemetry.swift -framework IOKit -o .build/shared-target-tests && .build/shared-target-tests
 ```
+
+Если на машине с Command Line Tools без полного Xcode дефолтный `MacOSX.sdk` требует отсутствующий плагин `SwiftUIMacros`, `build.sh` автоматически выбирает установленный совместимый `MacOSX26.*.sdk`.
 
 Иконку можно перерисовать скриптом `swift tools/icon/make-icon.swift` с последующим `iconutil -c icns Resources/AppIcon.iconset -o Resources/AppIcon.icns`.
 

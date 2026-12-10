@@ -15,6 +15,39 @@ struct Preset: Codable, Identifiable, Equatable {
     var maximumRPM: Int = 5000
     var minimums: [Int?]
     var hysteresis: Double = 3
+
+    init(id: UUID = UUID(), name: String, mode: PresetMode = .autoRange, sensorID: String? = nil,
+         fixedRPM: Int = 2000, minimumTemperature: Double = 45, maximumTemperature: Double = 85,
+         minimumRPM: Int = 2000, maximumRPM: Int = 5000, minimums: [Int?] = [2000], hysteresis: Double = 3) {
+        self.id = id
+        self.name = name
+        self.mode = mode
+        self.sensorID = sensorID
+        self.fixedRPM = fixedRPM
+        self.minimumTemperature = minimumTemperature
+        self.maximumTemperature = maximumTemperature
+        self.minimumRPM = minimumRPM
+        self.maximumRPM = maximumRPM
+        self.minimums = minimums
+        self.hysteresis = hysteresis
+    }
+
+    // Tolerant decoding: adding fields never breaks existing presets.json files.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? UUID()
+        name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? "Профиль"
+        mode = (try? c.decodeIfPresent(PresetMode.self, forKey: .mode)) ?? .autoRange
+        sensorID = try? c.decodeIfPresent(String.self, forKey: .sensorID)
+        fixedRPM = (try? c.decodeIfPresent(Int.self, forKey: .fixedRPM)) ?? 2000
+        minimumTemperature = (try? c.decodeIfPresent(Double.self, forKey: .minimumTemperature)) ?? 45
+        maximumTemperature = (try? c.decodeIfPresent(Double.self, forKey: .maximumTemperature)) ?? 85
+        minimumRPM = (try? c.decodeIfPresent(Int.self, forKey: .minimumRPM)) ?? 2000
+        maximumRPM = (try? c.decodeIfPresent(Int.self, forKey: .maximumRPM)) ?? 5000
+        minimums = (try? c.decodeIfPresent([Int?].self, forKey: .minimums)) ?? [2000]
+        hysteresis = (try? c.decodeIfPresent(Double.self, forKey: .hysteresis)) ?? 3
+    }
+
     var valid: Bool {
         !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && name.count <= 80
         && (1...8).contains(minimums.count) && (0...12_000).contains(fixedRPM)

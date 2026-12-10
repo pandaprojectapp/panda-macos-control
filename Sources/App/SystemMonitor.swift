@@ -56,13 +56,15 @@ enum GPUMonitor {
             func parent(_ key: String) -> Any? {
                 IORegistryEntrySearchCFProperty(service, kIOServicePlane, key as CFString, kCFAllocatorDefault, IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents))
             }
-            let model = (parent("model") as? Data).map { String(decoding: $0, as: UTF8.self).trimmingCharacters(in: .controlCharacters) }
+            let modelValue = parent("model")
+            let model = (modelValue as? String)
+                ?? (modelValue as? Data).map { String(decoding: $0, as: UTF8.self).trimmingCharacters(in: .controlCharacters) }
             let vramMB = (parent("VRAM,totalMB") as? NSNumber)?.doubleValue
             let className = IOObjectCopyClass(service).map { $0.takeRetainedValue() as String } ?? ""
-            let integrated = vramMB == nil || className.hasPrefix("Intel")
+            let integrated = vramMB == nil || className.hasPrefix("Intel") || className.hasPrefix("AGX")
             // Driver counters are unsigned and occasionally wrap; anything outside 0...1 TiB is noise.
             func number(_ key: String) -> Double? { (stats[key] as? NSNumber).map { Double($0.int64Value) }.flatMap { (0...1_099_511_627_776).contains($0) ? $0 : nil } }
-            let used = integrated ? number("inUseSysMemoryBytes") : number("inUseVidMemoryBytes")
+            let used = integrated ? (number("inUseSysMemoryBytes") ?? number("In use system memory")) : number("inUseVidMemoryBytes")
             result.append(GPUSample(id: id, name: model ?? (integrated ? "Встроенная графика" : "Дискретная графика"), integrated: integrated,
                                     utilization: number("Device Utilization %").map { min(100, max(0, $0)) },
                                     memoryUsed: used, memoryTotal: integrated ? nil : vramMB.map { $0 * 1_048_576 }))
@@ -97,12 +99,23 @@ struct BatterySnapshot {
         return Self.adapterProblem(watts: adapterWatts, voltage: adapterVoltage, model: Self.model)
     }
 
-    /// Stock charger watts of Intel MacBooks (USB-C era). Unknown models fall back to 30 W, the smallest Apple charger.
+    /// Stock charger watts of Intel and Apple Silicon MacBooks. Unknown models fall back to 30 W, the smallest Apple charger.
     static let stockWatts: [String: Int] = [
+        // Intel MacBooks
         "MacBookPro16,1": 96, "MacBookPro16,4": 96, "MacBookPro15,1": 87, "MacBookPro15,3": 87,
         "MacBookPro16,2": 61, "MacBookPro16,3": 61, "MacBookPro15,2": 61, "MacBookPro15,4": 61,
         "MacBookPro14,3": 87, "MacBookPro14,2": 61, "MacBookPro14,1": 61, "MacBookPro13,3": 87,
         "MacBookPro13,2": 61, "MacBookPro13,1": 61, "MacBookAir8,1": 30, "MacBookAir8,2": 30, "MacBookAir9,1": 30,
+        // Apple Silicon MacBook Air
+        "MacBookAir10,1": 30, "Mac14,2": 30, "Mac14,15": 35, "Mac15,12": 30, "Mac15,13": 35, "Mac16,12": 30, "Mac16,13": 35,
+        // Apple Silicon MacBook Pro 13/14" (base M-series)
+        "MacBookPro17,1": 61, "Mac14,7": 67, "Mac15,3": 70, "Mac16,1": 70, "Mac17,2": 70,
+        // Apple Silicon MacBook Pro 14" (Pro/Max)
+        "MacBookPro18,3": 96, "MacBookPro18,4": 96, "Mac14,5": 96, "Mac14,9": 96,
+        "Mac15,6": 96, "Mac15,8": 96, "Mac15,10": 96, "Mac16,6": 96, "Mac16,8": 96,
+        // Apple Silicon MacBook Pro 16" (Pro/Max)
+        "MacBookPro18,1": 140, "MacBookPro18,2": 140, "Mac14,6": 140, "Mac14,10": 140,
+        "Mac15,7": 140, "Mac15,9": 140, "Mac15,11": 140, "Mac16,5": 140, "Mac16,7": 140,
     ]
 
     static func adapterProblem(watts: Int?, voltage: Double?, model: String) -> String? {
@@ -133,7 +146,39 @@ struct BatterySnapshot {
         return Int((100 * Double(fullCapacity) / Double(designCapacity)).rounded())
     }
 
-    static func read() -> Self? {
+    mutating func applyBatteryProperties(_ data: [String: Any], packData: [String: Any]? = nil, smcTemp: Double? = nil) {
+        let nested = data["BatteryData"] as? [String: Any]
+        func intVal(_ key: String) -> Int? { (data[key] as? Int) ?? (nested?[key] as? Int) }
+
+        // Intel exposes decikelvin (2532...3732) at the top level; Apple Silicon exposes centidegrees C inside AppleSmartBatteryPack.
+        if let raw = data["Temperature"] as? Int, (2532...3732).contains(raw) {
+            temperature = Double(raw) / 10 - 273.15
+        } else if let raw = (packData?["Temperature"] as? Int) ?? (nested?["Temperature"] as? Int), (500...8500).contains(raw) {
+            temperature = Double(raw) / 100.0
+        } else if let smcTemp, (1...85).contains(smcTemp) {
+            temperature = smcTemp
+        }
+
+        if let current = intVal("AppleRawCurrentCapacity"), let maximum = intVal("AppleRawMaxCapacity"),
+           maximum > 0, (0...maximum).contains(current) {
+            rawLevel = Int((100 * Double(current) / Double(maximum)).rounded())
+        }
+        cycles = intVal("CycleCount")
+        designCapacity = intVal("DesignCapacity")
+        fullCapacity = intVal("AppleRawMaxCapacity")
+
+        let adapter = data["AdapterDetails"] as? [String: Any]
+        adapterWatts = adapter?["Watts"] as? Int
+        adapterVoltage = (adapter?["AdapterVoltage"] as? Int).map { Double($0) / 1000 }
+        adapterCurrent = (adapter?["Current"] as? Int).map { Double($0) / 1000 }
+        physicallyConnected = pluggedIn || (data["ExternalChargeCapable"] as? Bool == true && adapterWatts != nil)
+        if let voltage = data["Voltage"] as? NSNumber, let amperage = data["InstantAmperage"] as? NSNumber {
+            let watts = Double(voltage.int64Value) * Double(amperage.int64Value) / 1_000_000
+            if (-250...250).contains(watts) { batteryWatts = watts }
+        }
+    }
+
+    static func read(smcTemp: Double? = nil) -> Self? {
         guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
               let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [AnyObject] else { return nil }
         for source in sources {
@@ -155,27 +200,29 @@ struct BatterySnapshot {
                 var properties: Unmanaged<CFMutableDictionary>?
                 if IORegistryEntryCreateCFProperties(service, &properties, kCFAllocatorDefault, 0) == kIOReturnSuccess,
                    let data = properties?.takeRetainedValue() as? [String: Any] {
-                    if let raw = data["Temperature"] as? Int, (2532...3732).contains(raw) {
-                        reading.temperature = Double(raw) / 10 - 273.15
-                    }
-                    if let current = data["AppleRawCurrentCapacity"] as? Int, let maximum = data["AppleRawMaxCapacity"] as? Int, maximum > 0, (0...maximum).contains(current) {
-                        reading.rawLevel = Int((100 * Double(current) / Double(maximum)).rounded())
-                    }
-                    reading.cycles = data["CycleCount"] as? Int
-                    reading.designCapacity = data["DesignCapacity"] as? Int
-                    reading.fullCapacity = data["AppleRawMaxCapacity"] as? Int
-                    let adapter = data["AdapterDetails"] as? [String: Any]
-                    reading.adapterWatts = adapter?["Watts"] as? Int
-                    reading.adapterVoltage = (adapter?["AdapterVoltage"] as? Int).map { Double($0) / 1000 }
-                    reading.adapterCurrent = (adapter?["Current"] as? Int).map { Double($0) / 1000 }
-                    reading.physicallyConnected = reading.pluggedIn || (data["ExternalChargeCapable"] as? Bool == true && reading.adapterWatts != nil)
-                    if let voltage = data["Voltage"] as? NSNumber, let amperage = data["InstantAmperage"] as? NSNumber {
-                        let watts = Double(voltage.int64Value) * Double(amperage.int64Value) / 1_000_000
-                        if (-250...250).contains(watts) { reading.batteryWatts = watts }
-                    }
+                    let packData = readPackBatteryData(from: service)
+                    reading.applyBatteryProperties(data, packData: packData, smcTemp: smcTemp)
                 }
+            } else if let smcTemp, (1...85).contains(smcTemp) {
+                reading.temperature = smcTemp
             }
             return reading
+        }
+        return nil
+    }
+
+    private static func readPackBatteryData(from smartBattery: io_service_t) -> [String: Any]? {
+        var childIterator: io_iterator_t = 0
+        guard IORegistryEntryGetChildIterator(smartBattery, kIOServicePlane, &childIterator) == KERN_SUCCESS else { return nil }
+        defer { IOObjectRelease(childIterator) }
+        while case let child = IOIteratorNext(childIterator), child != 0 {
+            defer { IOObjectRelease(child) }
+            guard IOObjectConformsTo(child, "AppleSmartBatteryPack") != 0 else { continue }
+            var packProps: Unmanaged<CFMutableDictionary>?
+            guard IORegistryEntryCreateCFProperties(child, &packProps, kCFAllocatorDefault, 0) == kIOReturnSuccess,
+                  let dict = packProps?.takeRetainedValue() as? [String: Any] else { continue }
+            if let batteryData = dict["BatteryData"] as? [String: Any] { return batteryData }
+            return dict
         }
         return nil
     }

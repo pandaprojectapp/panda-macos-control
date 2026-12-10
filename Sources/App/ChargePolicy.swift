@@ -164,3 +164,33 @@ extension LimitPeriod {
         return p.id
     }
 }
+
+struct HelperCapabilities: Equatable {
+    enum ChargeBackend: String, Equatable { case bclm, chte, ch0b, assertion, unsupported = "none" }
+    enum AdapterBackend: String, Equatable { case chie, ch0i, unsupported = "none" }
+
+    var fans: Int
+    var charge: ChargeBackend
+    var adapter: AdapterBackend
+    var ftst: Bool
+    var model: String
+
+    static func parse(_ line: String) -> HelperCapabilities? {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("OK ") else { return nil }
+        var pairs: [String: String] = [:]
+        for part in trimmed.dropFirst(3).split(separator: " ") {
+            let kv = part.split(separator: "=", maxSplits: 1)
+            guard kv.count == 2 else { continue }
+            pairs[String(kv[0])] = String(kv[1])
+        }
+        guard let fansStr = pairs["fans"], let fans = Int(fansStr), (0...8).contains(fans),
+              let chargeStr = pairs["charge"], let charge = ChargeBackend(rawValue: chargeStr),
+              let adapterStr = pairs["adapter"], let adapter = AdapterBackend(rawValue: adapterStr) else {
+            return nil
+        }
+        let ftst = pairs["ftst"] == "1"
+        let model = pairs["model"] ?? ""
+        return HelperCapabilities(fans: fans, charge: charge, adapter: adapter, ftst: ftst, model: model)
+    }
+}
