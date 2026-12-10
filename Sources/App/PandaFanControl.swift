@@ -157,6 +157,7 @@ final class AppState: ObservableObject {
     private func sendProfile(_ profile: Preset, renewal: Bool, takeover: Bool = false) {
         guard !applying, !renewing, !restoring else { return }
         guard let targets = targets(for: profile), let left = targets[0], let right = targets[1], targets.count == 2 else {
+            if renewal { return } // a sensor read failed for one tick (e.g. right after wake): try again on the next one
             activeProfile = nil
             error = "Нет данных выбранного датчика или диапазон профиля неверен."
             return
@@ -175,6 +176,7 @@ final class AppState: ObservableObject {
                 if renewal && self.activeProfile == nil { return }
                 self.refresh()
                 if result == "OK profile", self.snapshot.fans.map(\.id) == [0, 1], self.snapshot.fans.allSatisfy({ $0.mode == 1 }) {
+                    if renewal, self.error != nil { self.error = nil } // a retried renewal went through
                     if takeover { self.handedToMacOS = false; self.recoveryMessage = "Активен профиль: \(profile.name)" }
                     if !renewal {
                         self.handedToMacOS = false
@@ -189,9 +191,6 @@ final class AppState: ObservableObject {
                     self.error = nil
                     self.recoveryMessage = self.handoverMessage(profile)
                 } else {
-                    self.activeProfile = nil
-                    self.handedToMacOS = false
-                    self.recoveryMessage = nil
                     let reason: String
                     if !compatible {
                         reason = !Helper.supported ? Helper.unsupportedText : version == nil ? "Системный помощник не отвечает." : "Версии приложения и системного помощника не совпадают."
@@ -201,6 +200,16 @@ final class AppState: ObservableObject {
                         reason = "Системный помощник не подтвердил профиль" + (result.map { " (\($0))" } ?? " (нет ответа)") + "."
                     }
                     self.error = reason + (self.automaticConfirmed ? " Оба вентилятора в режиме macOS." : " Возврат в режим macOS не подтверждён.")
+                    if renewal {
+                        // Background failure (helper busy after wake, a lost reply): keep the profile on and retry next tick.
+                        // The helper's own lease hands the fans to macOS meanwhile, so nothing is left unattended.
+                        self.handedToMacOS = self.automaticConfirmed
+                        self.error! += " Повторяю попытку."
+                        return
+                    }
+                    self.activeProfile = nil
+                    self.handedToMacOS = false
+                    self.recoveryMessage = nil
                 }
             }
         }
