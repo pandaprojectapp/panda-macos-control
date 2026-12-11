@@ -12,13 +12,15 @@ if [ -z "${SDKROOT:-}" ] && [ "$(xcode-select -p 2>/dev/null || true)" = "/Libra
     fi
   fi
 fi
-swift build -c release
+# Universal build: one app for Intel and Apple Silicon (each slice keeps its own model checks, see #if arch).
+swift build -c release --arch x86_64
+swift build -c release --arch arm64
 APP="PandaMacOSControl.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp .build/release/PandaFanControl "$APP/Contents/MacOS/"
+lipo -create .build/x86_64-apple-macosx/release/PandaFanControl .build/arm64-apple-macosx/release/PandaFanControl -output "$APP/Contents/MacOS/PandaFanControl"
 mkdir -p "$APP/Contents/Library/PrivilegedHelperTools"
-clang -I Sources/SMCReader/include -I Sources/Helper -Wall -Wextra -Werror Sources/Helper/main.c Sources/SMCReader/SMCReader.c -framework IOKit -o "$APP/Contents/Library/PrivilegedHelperTools/local.pandafancontrol.helper"
+clang -arch x86_64 -arch arm64 -mmacosx-version-min=13.0 -I Sources/SMCReader/include -I Sources/Helper -Wall -Wextra -Werror Sources/Helper/main.c Sources/SMCReader/SMCReader.c -framework IOKit -o "$APP/Contents/Library/PrivilegedHelperTools/local.pandafancontrol.helper"
 codesign -s - --force "$APP/Contents/MacOS/PandaFanControl"
 codesign -s - --force "$APP/Contents/Library/PrivilegedHelperTools/local.pandafancontrol.helper"
 cp helper.plist "$APP/Contents/Resources/local.pandafancontrol.helper.plist"
@@ -33,8 +35,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleDisplayName</key><string>Panda MacOS Control</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>CFBundleShortVersionString</key><string>1.2.3</string>
-  <key>CFBundleVersion</key><string>7</string>
+  <key>CFBundleShortVersionString</key><string>1.3.0</string>
+  <key>CFBundleVersion</key><string>8</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
   <key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>local.pandafancontrol</string><key>CFBundleURLSchemes</key><array><string>pandacontrol</string></array></dict></array>
