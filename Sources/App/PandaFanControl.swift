@@ -252,12 +252,33 @@ final class AppState: ObservableObject {
     var windowVisible = true
     private var idleTicks = 0
 
+    private var lastResumeCheck = Date.distantPast
+
+    /// The remembered profile could not start (helper missing or outdated at launch, e.g. right after an update):
+    /// every 30 s ask the helper, and switch the profile back on as soon as the right version answers.
+    private func resumeRemembered() {
+        guard !applying, !restoring, !renewing, hasFans, Date().timeIntervalSince(lastResumeCheck) >= 30,
+              let id = UserDefaults.standard.string(forKey: Self.rememberedKey).flatMap(UUID.init(uuidString:)),
+              presets.contains(where: { $0.id == id }) else { return }
+        lastResumeCheck = Date()
+        DispatchQueue.global(qos: .utility).async {
+            guard Self.helperRequest("PING") == Helper.version else { return }
+            DispatchQueue.main.async {
+                // The user may have switched a profile on or returned the fans to macOS meanwhile.
+                guard self.activeProfile == nil, UserDefaults.standard.string(forKey: Self.rememberedKey) == id.uuidString else { return }
+                self.selectedPreset = id
+                self.applyProfile()
+            }
+        }
+    }
+
     private func tick() {
         if !windowVisible && activeProfile == nil {
             idleTicks += 1
             guard idleTicks % 3 == 0 else { return }
         }
         refresh()
+        if activeProfile == nil { resumeRemembered() }
         guard let active = activeProfile, hasFans else { return }
         // Renew with the preset's current values so edits to an active profile take effect.
         var current = presets.first { $0.id == active.id && $0.valid } ?? active
