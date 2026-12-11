@@ -71,7 +71,7 @@
   <img src="docs/screenshots/charging-dark.png" width="49%" alt="Лимит заряда, тёмная тема">
 </p>
 
-## Совместимость (ветка `apple-silicon`)
+## Совместимость
 
 | | |
 |---|---|
@@ -166,6 +166,10 @@ clang -Wall -Wextra -Werror -I Sources/SMCReader/include -c Sources/SMCReader/SM
    rm -rf ~/Library/Application\ Support/PandaFanControl
    ```
 4. Удалите `PandaMacOSControl.app`.
+
+## Благодарности
+
+Огромное спасибо **[@KiselevP](https://github.com/KiselevP)** за поддержку Apple Silicon (M1–M5): работу с любым числом вентиляторов, управление зарядкой через `CHTE`/`CH0B`/`CHIE`, новый протокол помощника и тесты на реальном железе. Благодаря ему Panda MacOS Control работает не только на Intel.
 
 ## Отказ от ответственности
 
