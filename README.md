@@ -85,7 +85,7 @@
 
 ## Установка
 
-1. Скачайте `PandaMacOSControl-1.2.2.zip` со страницы [**Releases**](https://github.com/pandaprojectapp/panda-macos-control/releases/latest), распакуйте и перенесите `PandaMacOSControl.app` в «Программы».
+1. Скачайте `PandaMacOSControl-1.2.3-apple-silicon.zip` (или `PandaMacOSControl-1.2.3.zip` для Intel) со страницы [**Releases**](https://github.com/pandaprojectapp/panda-macos-control/releases), распакуйте и перенесите `PandaMacOSControl.app` в «Программы».
 2. Приложение не подписано сертификатом Apple Developer, поэтому при первом запуске macOS его заблокирует. Откройте **Системные настройки → Конфиденциальность и безопасность** и нажмите **«Всё равно открыть»**. Или выполните в Терминале:
    ```bash
    xattr -dr com.apple.quarantine /Applications/PandaMacOSControl.app
